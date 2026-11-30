@@ -9,6 +9,8 @@ import { r2Client, R2_BUCKET_NAME, R2_PUBLIC_URL, isR2Configured } from '../conf
 import {
   sendWelcomeEmail,
   sendPasswordResetEmail,
+  sendPasswordResetConfirmationEmail,
+  sendForgotPasswordNotificationEmail,
   sendLoginAlertEmail,
   sendAdminNewUserNotificationEmail,
   validateEmailAddress
@@ -649,13 +651,12 @@ authRouter.post('/forgot-password', async (req: Request, res: Response) => {
       { expiresIn: '15m' }
     );
 
-    const requestOrigin = typeof req.headers.origin === 'string' && !req.headers.origin.startsWith('capacitor://')
-      ? req.headers.origin
-      : '';
+    const rawOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const isLiveWebOrigin = /^https:\/\/(?!localhost\b)/i.test(rawOrigin);
     const frontendBase = (
+      (isLiveWebOrigin ? rawOrigin : '') ||
       process.env.FRONTEND_URL ||
-      requestOrigin ||
-      'https://news-app-frontend-mathis-projects-a3546874.vercel.app'
+      'https://www.spotlight360.in'
     ).replace(/\/+$/, '');
     const resetUrl = `${frontendBase}/?resetToken=${encodeURIComponent(resetToken)}&email=${encodeURIComponent(cleanEmail)}`;
 
@@ -678,6 +679,36 @@ authRouter.post('/forgot-password', async (req: Request, res: Response) => {
         error: emailResult.userMessage || 'Failed to send password reset email.',
         code: emailResult.errorCode
       });
+    }
+
+    // Send email notification to noreply@spotlight360.in whenever Forgot Password is used
+    const notifyRecipient = (
+      process.env.FORGOT_PASSWORD_NOTIFY_EMAIL ||
+      process.env.SMTP_USER ||
+      'noreply@spotlight360.in'
+    )
+      .trim()
+      .toLowerCase();
+
+    if (notifyRecipient && notifyRecipient !== cleanEmail) {
+      sendForgotPasswordNotificationEmail({
+        to: notifyRecipient,
+        event: 'requested',
+        userEmail: cleanEmail,
+        displayName: userRow.display_name || userRow.handle || 'User',
+        handle: userRow.handle,
+        origin: rawOrigin || frontendBase
+      })
+        .then((notifyRes) => {
+          if (!notifyRes.ok && !notifyRes.skipped) {
+            console.warn(
+              `[Forgot Password Notify Warning] recipient=${notifyRes.recipient} code=${notifyRes.errorCode} error=${notifyRes.errorMessage}`
+            );
+          }
+        })
+        .catch((err) => {
+          console.warn('[Forgot Password Notify Error]:', err?.message || err);
+        });
     }
 
     return res.json({
@@ -820,6 +851,50 @@ authRouter.post('/reset-password', async (req: Request, res: Response) => {
 
     if (!passwordUpdated) {
       return res.status(500).json({ success: false, error: 'Failed to update password. Please try again.' });
+    }
+
+    // Send password update confirmation to user and email notification to noreply@spotlight360.in
+    try {
+      const targetEmail = (tokenRow?.email || email || '').trim().toLowerCase();
+      let resolvedUser: any = null;
+      try {
+        const rows = await fetchSupabaseRest(`users?id=eq.${encodeURIComponent(targetUserId)}&limit=1`);
+        if (Array.isArray(rows) && rows.length > 0) resolvedUser = rows[0];
+      } catch {}
+
+      const userEmail = (resolvedUser?.email || targetEmail).trim().toLowerCase();
+      const displayName = resolvedUser?.display_name || resolvedUser?.handle || 'User';
+      const handle = resolvedUser?.handle;
+      const notifConfig = await getNotificationRecipientConfig();
+
+      if (userEmail && notifConfig.userEmailNotificationsEnabled) {
+        sendPasswordResetConfirmationEmail({
+          to: userEmail,
+          displayName,
+          handle
+        }).catch(() => {});
+      }
+
+      const notifyRecipient = (
+        process.env.FORGOT_PASSWORD_NOTIFY_EMAIL ||
+        process.env.SMTP_USER ||
+        'noreply@spotlight360.in'
+      )
+        .trim()
+        .toLowerCase();
+
+      if (notifyRecipient && notifyRecipient !== userEmail) {
+        sendForgotPasswordNotificationEmail({
+          to: notifyRecipient,
+          event: 'completed',
+          userEmail: userEmail || 'unknown',
+          displayName,
+          handle,
+          origin: typeof req.headers.origin === 'string' ? req.headers.origin : 'Spotlight360 App'
+        }).catch(() => {});
+      }
+    } catch (mailErr: any) {
+      console.warn('[Reset Password Notification Warning]:', mailErr?.message || mailErr);
     }
 
     console.log(`[Auth API] Password reset completed for user ${targetUserId}`);

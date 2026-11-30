@@ -418,6 +418,122 @@ export async function sendPasswordResetEmail(params: {
   return sendMailWithFallback({ to: params.to, subject, text, html });
 }
 
+export async function sendPasswordResetConfirmationEmail(params: {
+  to: string;
+  displayName: string;
+  handle?: string;
+}): Promise<EmailSendResult> {
+  const safeName = escapeHtml(params.displayName || 'User');
+  const safeHandle = escapeHtml(params.handle || 'spotlight_user');
+  const timeStr = new Date().toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    dateStyle: 'medium',
+    timeStyle: 'short'
+  });
+
+  const subject = 'Spotlight360 Password Updated Successfully';
+  const text = [
+    `Hi ${params.displayName},`,
+    '',
+    `Your password for Spotlight360 (@${params.handle || 'spotlight_user'}) was successfully reset on ${timeStr} (IST).`,
+    '',
+    'If you did not perform this change, please contact support immediately at noreply@spotlight360.in.',
+    '— Spotlight360 Team'
+  ].join('\n');
+
+  const html = `
+    <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 560px; margin: 0 auto; background: #f8fafc; padding: 24px;">
+      <div style="background: #ffffff; border-radius: 16px; padding: 28px; border: 1px solid #e2e8f0;">
+        <div style="display: inline-block; background: linear-gradient(135deg, #10b981 0%, #059669 100%); color: #ffffff; font-weight: 800; font-size: 16px; padding: 8px 14px; border-radius: 10px; margin-bottom: 18px;">
+          Spotlight360
+        </div>
+        <h2 style="margin: 0 0 10px; color: #0f172a; font-size: 20px;">Password Reset Confirmed</h2>
+        <p style="margin: 0 0 14px; color: #475569; font-size: 14px; line-height: 1.6;">
+          Hi <strong>${safeName}</strong>, the password for <strong>@${safeHandle}</strong> was updated on <strong>${escapeHtml(timeStr)} (IST)</strong>.
+        </p>
+        <p style="margin: 0; color: #94a3b8; font-size: 12px;">
+          Sent automatically by Spotlight360 &bull; noreply@spotlight360.in
+        </p>
+      </div>
+    </div>
+  `;
+
+  return sendMailWithFallback({ to: params.to, subject, text, html });
+}
+
+export async function sendForgotPasswordNotificationEmail(params: {
+  to?: string;
+  event: 'requested' | 'completed';
+  userEmail: string;
+  displayName: string;
+  handle?: string;
+  origin?: string;
+}): Promise<EmailSendResult> {
+  const targetRecipient = (
+    params.to ||
+    process.env.FORGOT_PASSWORD_NOTIFY_EMAIL ||
+    process.env.SMTP_USER ||
+    'noreply@spotlight360.in'
+  ).trim();
+
+  const safeName = escapeHtml(params.displayName || 'User');
+  const safeHandle = escapeHtml(params.handle || 'spotlight_user');
+  const safeUserEmail = escapeHtml(params.userEmail);
+  const safeOrigin = escapeHtml(params.origin || 'Spotlight360 App');
+  const isCompleted = params.event === 'completed';
+  const timeStr = new Date().toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    dateStyle: 'medium',
+    timeStyle: 'short'
+  });
+
+  const subject = isCompleted
+    ? `Spotlight360 Password Reset Completed — @${params.handle || 'spotlight_user'}`
+    : `Spotlight360 Forgot Password Request — @${params.handle || 'spotlight_user'}`;
+
+  const text = [
+    isCompleted
+      ? 'A user completed a password reset on Spotlight360.'
+      : 'A user requested a forgot-password reset code on Spotlight360.',
+    '',
+    `User: ${params.displayName} (@${params.handle || 'spotlight_user'})`,
+    `Account Email: ${params.userEmail}`,
+    `Event: ${isCompleted ? 'Password Reset Completed' : 'Reset OTP & Link Sent'}`,
+    `Source: ${params.origin || 'Spotlight360 App'}`,
+    `Time: ${timeStr} (IST)`
+  ].join('\n');
+
+  const html = `
+    <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 560px; margin: 0 auto; background: #f8fafc; padding: 24px;">
+      <div style="background: #ffffff; border-radius: 16px; padding: 28px; border: 1px solid #e2e8f0;">
+        <div style="display: inline-block; background: linear-gradient(135deg, #ff4500 0%, #ea580c 100%); color: #ffffff; font-weight: 800; font-size: 16px; padding: 8px 14px; border-radius: 10px; margin-bottom: 18px;">
+          Spotlight360 Security Alert
+        </div>
+        <h2 style="margin: 0 0 10px; color: #0f172a; font-size: 20px;">
+          ${isCompleted ? 'Password Reset Completed' : 'Forgot Password Requested'}
+        </h2>
+        <p style="margin: 0 0 14px; color: #475569; font-size: 14px; line-height: 1.5;">
+          ${isCompleted
+            ? 'A Spotlight360 user has updated their password:'
+            : 'A Forgot Password reset code and link was requested on Spotlight360:'}
+        </p>
+        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 14px 16px; margin-bottom: 16px; font-size: 13px; color: #334155; line-height: 1.7;">
+          <div><strong>User:</strong> ${safeName} (@${safeHandle})</div>
+          <div><strong>Account Email:</strong> ${safeUserEmail}</div>
+          <div><strong>Status:</strong> ${isCompleted ? 'Password Updated Successfully' : '6-Digit Reset OTP & Link Sent'}</div>
+          <div><strong>Source:</strong> ${safeOrigin}</div>
+          <div><strong>Time:</strong> ${escapeHtml(timeStr)} (IST)</div>
+        </div>
+        <p style="margin: 0; color: #94a3b8; font-size: 12px;">
+          Notification delivered to ${escapeHtml(targetRecipient)} &bull; Spotlight360 Auth Service
+        </p>
+      </div>
+    </div>
+  `;
+
+  return sendMailWithFallback({ to: targetRecipient, subject, text, html });
+}
+
 export async function sendLoginAlertEmail(params: {
   to: string;
   displayName: string;
