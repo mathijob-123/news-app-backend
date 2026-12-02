@@ -10,6 +10,17 @@ import {
   getNotificationRecipientConfig
 } from '../services/settingsService.js';
 import {
+  getCreatorRewardSettings,
+  updateCreatorRewardSettings,
+  getCreatorWalletAndLedger,
+  approvePostWithReward,
+  rejectOrReversePostWithReward,
+  redeemCreatorPointsAtomic,
+  getAdminRewardReports,
+  mapWalletRowFull,
+  mapRewardTransactionRow
+} from '../services/rewardService.js';
+import {
   validateEmailAddress,
   sendTestNotificationEmail,
   isSmtpConfigured
@@ -83,6 +94,19 @@ function getUserIdFromRequest(req: Request): string | null {
   if (req.body && req.body.userId && typeof req.body.userId === 'string') {
     return req.body.userId;
   }
+  return null;
+}
+
+function getAuthIdentityFromRequest(req: Request): { id: string; email?: string; role?: string } | null {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.split(' ')[1];
+  try {
+    const decoded: any = jwt.verify(token, JWT_SECRET);
+    if (decoded && decoded.id) {
+      return { id: decoded.id, email: decoded.email, role: decoded.role };
+    }
+  } catch {}
   return null;
 }
 
@@ -163,13 +187,35 @@ function mapPostRow(row: any): VideoPost {
     shareCount: Number(row.share_count || 0),
     isBreaking: row.is_breaking,
     adminReviewStatus: row.admin_review_status,
-    adminPayoutAmount: Number(row.admin_payout_amount || 0),
-    priceAward: Number(row.price_award || row.admin_payout_amount || 0),
+    adminPayoutAmount:
+      row.admin_review_status === 'pending_review' || row.admin_review_status === 'rejected'
+        ? 0
+        : Number(row.points_awarded ?? row.admin_payout_amount ?? 0),
+    priceAward:
+      row.admin_review_status === 'pending_review' || row.admin_review_status === 'rejected'
+        ? 0
+        : Number(row.points_awarded ?? row.price_award ?? row.admin_payout_amount ?? 0),
     rpmRate: Number(row.rpm_rate || 350.0),
-    adminBountyAwarded: Number(row.admin_bounty_awarded || 0),
+    adminBountyAwarded:
+      row.admin_review_status === 'pending_review' || row.admin_review_status === 'rejected'
+        ? 0
+        : Number(row.admin_bounty_awarded || 0),
     adminDisbursedDate: row.admin_disbursed_date,
     adminReviewerDesk: row.admin_reviewer_desk,
     rejectionReason: row.rejection_reason,
+    pointsAwarded:
+      row.admin_review_status === 'pending_review' || row.admin_review_status === 'rejected'
+        ? 0
+        : Number(row.points_awarded ?? row.admin_payout_amount ?? 0),
+    rewardAmountInr:
+      row.admin_review_status === 'pending_review' || row.admin_review_status === 'rejected'
+        ? 0
+        : Number(row.reward_amount_inr ?? 0),
+    rewardConversionPoints: row.reward_conversion_points ? Number(row.reward_conversion_points) : undefined,
+    rewardConversionAmountInr: row.reward_conversion_amount_inr ? Number(row.reward_conversion_amount_inr) : undefined,
+    rewardTransactionId: row.reward_transaction_id || undefined,
+    rewardCredited: Boolean(row.reward_credited),
+    creditedAt: row.credited_at || undefined,
     createdAt: row.created_at
   };
 }
@@ -260,31 +306,11 @@ function mapNotificationRow(row: any): AppNotification {
 }
 
 function mapWalletRow(row: any): Wallet {
-  return {
-    id: row.id,
-    userId: row.user_id,
-    balance: Number(row.balance || 0),
-    lifetimeEarnings: Number(row.lifetime_earnings || 0),
-    thisMonthEarnings: Number(row.this_month_earnings || 0),
-    nextPayoutDate: row.next_payout_date,
-    payoutMethod: row.payout_method,
-    qualifiedViewsTotal: Number(row.qualified_views_total || 0)
-  };
+  return mapWalletRowFull(row);
 }
 
 function mapTransactionRow(row: any): Transaction {
-  return {
-    id: row.id,
-    walletId: row.wallet_id,
-    type: row.type,
-    amount: Number(row.amount || 0),
-    relatedPostId: row.related_post_id,
-    relatedPostTitle: row.related_post_title,
-    status: row.status,
-    method: row.method,
-    adminDesk: row.admin_desk,
-    createdAt: row.created_at
-  };
+  return mapRewardTransactionRow(row);
 }
 
 function mapAdRow(row: any): Advertisement {
@@ -752,11 +778,24 @@ apiRouter.post('/posts', async (req: Request, res: Response) => {
     });
   }
 
+  const adminCheck = verifyAdminRequest(req);
+  const requestedAutoApprove =
+    adminCheck.authorized &&
+    (p.adminReviewStatus === 'verified_approved' ||
+      p.adminReviewStatus === 'bounty_awarded' ||
+      p.status === 'published');
+
   if (!p.id) p.id = `post_${Date.now()}`;
   if (!p.createdAt) p.createdAt = new Date().toISOString();
-  p.status = p.status || 'published';
-  p.adminReviewStatus = p.adminReviewStatus || 'verified_approved';
-  p.priceAward = p.priceAward || 0;
+  // Citizen submissions ALWAYS start as pending_review with 0 credited points until Admin approves
+  p.status = requestedAutoApprove ? 'in_review' : 'in_review';
+  p.adminReviewStatus = 'pending_review';
+  p.adminPayoutAmount = 0;
+  p.priceAward = 0;
+  p.adminBountyAwarded = 0;
+  p.pointsAwarded = 0;
+  p.rewardAmountInr = 0;
+  p.rewardCredited = false;
   p.rpmRate = p.rpmRate || 350;
 
   const defaultCdnVideos = [
@@ -799,6 +838,9 @@ apiRouter.post('/posts', async (req: Request, res: Response) => {
     memPosts.unshift(p);
   }
 
+  let dbSaved = false;
+  let dbSource = 'in_memory';
+
   // 1. Try Supabase direct PostgreSQL pool query if active
   if (hasDb) {
     try {
@@ -815,10 +857,6 @@ apiRouter.post('/posts', async (req: Request, res: Response) => {
         ) ON CONFLICT (id) DO UPDATE SET
           headline = EXCLUDED.headline,
           caption = EXCLUDED.caption,
-          status = EXCLUDED.status,
-          admin_review_status = EXCLUDED.admin_review_status,
-          price_award = EXCLUDED.price_award,
-          rpm_rate = EXCLUDED.rpm_rate,
           location_id = EXCLUDED.location_id,
           district = EXCLUDED.district,
           taluk = EXCLUDED.taluk,
@@ -828,65 +866,98 @@ apiRouter.post('/posts', async (req: Request, res: Response) => {
         [
           p.id, p.creatorId || 'usr_tn_001', p.creatorName, p.creatorHandle, p.creatorAvatar, p.creatorVerified || false,
           p.type || 'video', p.mediaUrl, p.thumbnailUrl, p.headline, p.caption, p.category, JSON.stringify(p.location),
-          p.sourceCitation || null, p.durationSeconds || 0, p.status, p.isBreaking || false,
-          p.adminReviewStatus, p.adminPayoutAmount || 0, p.priceAward || 0, p.rpmRate || 350, p.adminBountyAwarded || 0, p.createdAt,
+          p.sourceCitation || null, p.durationSeconds || 0, 'in_review', p.isBreaking || false,
+          'pending_review', 0, 0, p.rpmRate || 350, 0, p.createdAt,
           resolvedLocId, resolvedDistrict, resolvedTaluk, resolvedArea
         ]
       );
-      return res.status(201).json({ success: true, data: p, source: 'supabase_postgres' });
+      dbSaved = true;
+      dbSource = 'supabase_postgres';
     } catch (err: any) {
       console.warn('[DB Insert Error] Pool query failed, syncing to Supabase REST:', err.message);
     }
   }
 
   // 2. Persist to Supabase via REST API (works seamlessly across all Vercel serverless containers)
-  try {
-    const supaInsert = await fetch(`${SUPABASE_URL}/rest/v1/video_posts`, {
-      method: 'POST',
-      headers: {
-        apikey: SUPABASE_ANON_KEY,
-        Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-        'Content-Type': 'application/json',
-        Prefer: 'resolution=merge-duplicates,return=representation'
-      },
-      body: JSON.stringify({
-        id: p.id,
-        creator_id: p.creatorId || 'usr_tn_001',
-        creator_name: p.creatorName,
-        creator_handle: p.creatorHandle,
-        creator_avatar: p.creatorAvatar,
-        creator_verified: p.creatorVerified || false,
-        type: p.type || 'video',
-        media_url: p.mediaUrl,
-        thumbnail_url: p.thumbnailUrl,
-        headline: p.headline,
-        caption: p.caption,
-        category: p.category,
-        location: p.location,
-        location_id: resolvedLocId,
-        district: resolvedDistrict,
-        taluk: resolvedTaluk,
-        area: resolvedArea,
-        source_citation: p.sourceCitation || null,
-        duration_seconds: p.durationSeconds || 0,
-        status: p.status || 'published',
-        is_breaking: p.isBreaking || false,
-        admin_review_status: p.adminReviewStatus || 'verified_approved',
-        admin_payout_amount: p.adminPayoutAmount || 0,
-        price_award: p.priceAward || 0,
-        rpm_rate: p.rpmRate || 350,
-        admin_bounty_awarded: p.adminBountyAwarded || 0,
-        created_at: p.createdAt
-      })
-    });
-    if (supaInsert.ok) {
-      return res.status(201).json({ success: true, data: p, source: 'supabase_rest' });
+  if (!dbSaved) {
+    try {
+      const supaInsert = await fetch(`${SUPABASE_URL}/rest/v1/video_posts`, {
+        method: 'POST',
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+          'Content-Type': 'application/json',
+          Prefer: 'resolution=merge-duplicates,return=representation'
+        },
+        body: JSON.stringify({
+          id: p.id,
+          creator_id: p.creatorId || 'usr_tn_001',
+          creator_name: p.creatorName,
+          creator_handle: p.creatorHandle,
+          creator_avatar: p.creatorAvatar,
+          creator_verified: p.creatorVerified || false,
+          type: p.type || 'video',
+          media_url: p.mediaUrl,
+          thumbnail_url: p.thumbnailUrl,
+          headline: p.headline,
+          caption: p.caption,
+          category: p.category,
+          location: p.location,
+          location_id: resolvedLocId,
+          district: resolvedDistrict,
+          taluk: resolvedTaluk,
+          area: resolvedArea,
+          source_citation: p.sourceCitation || null,
+          duration_seconds: p.durationSeconds || 0,
+          status: 'in_review',
+          is_breaking: p.isBreaking || false,
+          admin_review_status: 'pending_review',
+          admin_payout_amount: 0,
+          price_award: 0,
+          rpm_rate: p.rpmRate || 350,
+          admin_bounty_awarded: 0,
+          created_at: p.createdAt
+        })
+      });
+      if (supaInsert.ok) {
+        dbSaved = true;
+        dbSource = 'supabase_rest';
+      }
+    } catch (restErr: any) {
+      console.warn('[Supabase REST Insert Error]:', restErr.message);
     }
-  } catch (restErr: any) {
-    console.warn('[Supabase REST Insert Error]:', restErr.message);
   }
 
-  res.status(201).json({ success: true, data: p, source: 'in_memory' });
+  // 3. If an authorized Admin explicitly auto-approved at creation time, run atomic reward approval
+  if (requestedAutoApprove && dbSaved) {
+    try {
+      const approvalRes = await approvePostWithReward({
+        postId: p.id,
+        adminEmail: adminCheck.adminEmail || 'admin@spotlight360.in',
+        adminDesk: p.adminReviewerDesk || 'SuperAdmin Desk',
+        isBreaking: p.isBreaking,
+        rpmRate: p.rpmRate,
+        sourceCitation: p.sourceCitation,
+        location: p.location
+      });
+      if (approvalRes?.success && approvalRes?.post) {
+        const approvedPost = mapPostRow(approvalRes.post);
+        const idx = memPosts.findIndex((item) => item.id === p.id);
+        if (idx >= 0) memPosts[idx] = approvedPost;
+        return res.status(201).json({
+          success: true,
+          data: approvedPost,
+          wallet: approvalRes.wallet ? mapWalletRowFull(approvalRes.wallet) : undefined,
+          transaction: approvalRes.transaction ? mapRewardTransactionRow(approvalRes.transaction) : undefined,
+          source: dbSource
+        });
+      }
+    } catch (approveErr: any) {
+      console.warn('[Auto-Approve Reward Error]:', approveErr?.message || approveErr);
+    }
+  }
+
+  return res.status(201).json({ success: true, data: p, source: dbSource });
 });
 
 apiRouter.get('/posts/:id', async (req: Request, res: Response) => {
@@ -1205,8 +1276,99 @@ apiRouter.get('/share/:id', handleReelSharePreview);
 
 apiRouter.patch('/posts/:id', async (req: Request, res: Response) => {
   const postId = req.params.id as string;
-  const updates = req.body;
+  const updates = req.body || {};
 
+  // Detect approval or rejection/reversal state transitions
+  const nextReviewStatus = updates.adminReviewStatus;
+  const isApprovalTransition =
+    nextReviewStatus === 'verified_approved' ||
+    nextReviewStatus === 'bounty_awarded';
+  const isRejectionOrReversal =
+    nextReviewStatus === 'rejected' ||
+    nextReviewStatus === 'pending_review' ||
+    updates.status === 'rejected' ||
+    updates.status === 'removed';
+
+  if (isApprovalTransition || isRejectionOrReversal) {
+    const adminCheck = verifyAdminRequest(req);
+    if (!adminCheck.authorized) {
+      return res.status(403).json({
+        success: false,
+        error: adminCheck.reason || 'Admin authorization is required to approve or reject videos.'
+      });
+    }
+
+    try {
+      if (isApprovalTransition) {
+        const result = await approvePostWithReward({
+          postId,
+          adminEmail: adminCheck.adminEmail || 'admin@spotlight360.in',
+          adminDesk: updates.adminReviewerDesk || 'Chennai & Tiruvallur Admin Bureau',
+          pointsOverride: updates.pointsOverride ? Number(updates.pointsOverride) : null,
+          bountyPoints: updates.adminBountyAwarded ? Number(updates.adminBountyAwarded) : 0,
+          isBreaking: updates.isBreaking ?? null,
+          rpmRate: updates.rpmRate ?? null,
+          sourceCitation: updates.sourceCitation ?? null,
+          location: updates.location ?? null
+        });
+
+        if (!result?.success) {
+          return res.status(404).json({ success: false, error: result?.error || 'Post not found' });
+        }
+
+        const mappedPost = mapPostRow(result.post);
+        const idx = memPosts.findIndex((p) => p.id === postId);
+        if (idx >= 0) memPosts[idx] = mappedPost;
+        else memPosts.unshift(mappedPost);
+
+        return res.json({
+          success: true,
+          data: mappedPost,
+          wallet: result.wallet ? mapWalletRowFull(result.wallet) : undefined,
+          transaction: result.transaction ? mapRewardTransactionRow(result.transaction) : undefined,
+          alreadyCredited: Boolean(result.already_credited),
+          creditedPoints: Number(result.credited_points || 0),
+          rewardAmountInr: Number(result.reward_amount_inr || 0),
+          source: 'supabase_rpc'
+        });
+      }
+
+      if (isRejectionOrReversal) {
+        const revStatus = nextReviewStatus === 'pending_review' ? 'pending_review' : 'rejected';
+        const postStatus = updates.status || (revStatus === 'pending_review' ? 'in_review' : 'rejected');
+        const result = await rejectOrReversePostWithReward({
+          postId,
+          newReviewStatus: revStatus,
+          newPostStatus: postStatus,
+          reason: updates.rejectionReason || 'Rejected by Admin',
+          adminEmail: adminCheck.adminEmail || 'admin@spotlight360.in'
+        });
+
+        if (!result?.success) {
+          return res.status(404).json({ success: false, error: result?.error || 'Post not found' });
+        }
+
+        const mappedPost = mapPostRow(result.post);
+        const idx = memPosts.findIndex((p) => p.id === postId);
+        if (idx >= 0) memPosts[idx] = mappedPost;
+
+        return res.json({
+          success: true,
+          data: mappedPost,
+          wallet: result.wallet ? mapWalletRowFull(result.wallet) : undefined,
+          reversed: Boolean(result.reversed),
+          reversedPoints: Number(result.reversed_points || 0),
+          reversedInr: Number(result.reversed_inr || 0),
+          source: 'supabase_rpc'
+        });
+      }
+    } catch (rpcErr: any) {
+      console.error('[PATCH /posts/:id Reward RPC Error]:', rpcErr?.message || rpcErr);
+      return res.status(500).json({ success: false, error: rpcErr?.message || 'Failed to update review status atomically' });
+    }
+  }
+
+  // Non-reward editorial/engagement metadata update
   if (hasDb) {
     try {
       const existing = await pool.query('SELECT * FROM video_posts WHERE id = $1', [postId]);
@@ -1214,36 +1376,20 @@ apiRouter.patch('/posts/:id', async (req: Request, res: Response) => {
         const merged = { ...mapPostRow(existing.rows[0]), ...updates };
         await pool.query(
           `UPDATE video_posts SET
-            admin_review_status = $1,
-            admin_payout_amount = $2,
-            price_award = $3,
-            rpm_rate = $4,
-            admin_bounty_awarded = $5,
-            admin_disbursed_date = $6,
-            admin_reviewer_desk = $7,
-            rejection_reason = $8,
-            location = $9,
-            source_citation = COALESCE($10, source_citation),
-            is_breaking = COALESCE($11, is_breaking),
-            status = COALESCE($12, status),
-            view_count = $13,
-            like_count = $14,
-            comment_count = $15,
+            rpm_rate = $1,
+            location = $2,
+            source_citation = COALESCE($3, source_citation),
+            is_breaking = COALESCE($4, is_breaking),
+            view_count = $5,
+            like_count = $6,
+            comment_count = $7,
             updated_at = NOW()
-           WHERE id = $16`,
+           WHERE id = $8`,
           [
-            merged.adminReviewStatus || 'verified_approved',
-            merged.adminPayoutAmount ?? (merged.priceAward || 0),
-            merged.priceAward ?? 0,
             merged.rpmRate ?? 350,
-            merged.adminBountyAwarded ?? 0,
-            merged.adminDisbursedDate || null,
-            merged.adminReviewerDesk || null,
-            merged.rejectionReason || null,
             JSON.stringify(merged.location || {}),
             merged.sourceCitation || null,
             merged.isBreaking ?? false,
-            merged.status || 'published',
             merged.viewCount ?? 0,
             merged.likeCount ?? 0,
             merged.commentCount ?? 0,
@@ -1251,64 +1397,58 @@ apiRouter.patch('/posts/:id', async (req: Request, res: Response) => {
           ]
         );
 
-        // Keep memPosts in sync
         const idx = memPosts.findIndex((p) => p.id === postId);
-        if (idx >= 0) {
-          memPosts[idx] = merged;
-        } else {
-          memPosts.unshift(merged);
-        }
+        if (idx >= 0) memPosts[idx] = merged;
+        else memPosts.unshift(merged);
 
-        return res.json({ success: true, data: merged });
+        return res.json({ success: true, data: merged, source: 'supabase_postgres' });
       }
     } catch (err: any) {
       console.warn('[DB Patch Error]:', err.message);
     }
   }
 
+  // Supabase REST fallback for metadata updates
+  try {
+    const restPatch: any = { updated_at: new Date().toISOString() };
+    if (updates.location !== undefined) restPatch.location = updates.location;
+    if (updates.sourceCitation !== undefined) restPatch.source_citation = updates.sourceCitation;
+    if (updates.isBreaking !== undefined) restPatch.is_breaking = updates.isBreaking;
+    if (updates.rpmRate !== undefined) restPatch.rpm_rate = updates.rpmRate;
+    if (updates.viewCount !== undefined) restPatch.view_count = updates.viewCount;
+    if (updates.likeCount !== undefined) restPatch.like_count = updates.likeCount;
+    if (updates.commentCount !== undefined) restPatch.comment_count = updates.commentCount;
+
+    const sRes = await fetch(`${SUPABASE_URL}/rest/v1/video_posts?id=eq.${encodeURIComponent(postId)}`, {
+      method: 'PATCH',
+      headers: {
+        apikey: SUPABASE_ANON_KEY,
+        Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+        'Content-Type': 'application/json',
+        Prefer: 'return=representation'
+      },
+      body: JSON.stringify(restPatch)
+    });
+    if (sRes.ok) {
+      const rows: any = await sRes.json();
+      if (Array.isArray(rows) && rows[0]) {
+        const mapped = mapPostRow(rows[0]);
+        const idx = memPosts.findIndex((p) => p.id === postId);
+        if (idx >= 0) memPosts[idx] = mapped;
+        return res.json({ success: true, data: mapped, source: 'supabase_rest' });
+      }
+    }
+  } catch (restErr: any) {
+    console.warn('[Supabase REST Patch Error]:', restErr?.message || restErr);
+  }
+
   const idx = memPosts.findIndex((p) => p.id === postId);
   if (idx !== -1) {
     memPosts[idx] = { ...memPosts[idx], ...updates };
-    return res.json({ success: true, data: memPosts[idx] });
+    return res.json({ success: true, data: memPosts[idx], source: 'in_memory' });
   }
 
-  // If post was created client-side or during local session, register and return it gracefully
-  const fallbackPost: VideoPost = {
-    id: postId,
-    creatorId: updates.creatorId || 'usr_tn_001',
-    creatorName: updates.creatorName || 'Citizen Reporter',
-    creatorHandle: updates.creatorHandle || 'citizen_reporter',
-    creatorAvatar: updates.creatorAvatar || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200',
-    creatorVerified: updates.creatorVerified || false,
-    type: updates.type || 'video',
-    mediaUrl: updates.mediaUrl || '',
-    thumbnailUrl: updates.thumbnailUrl || updates.mediaUrl || '',
-    headline: updates.headline || 'Citizen Dispatch',
-    caption: updates.caption || '',
-    category: updates.category || 'civic',
-    location: updates.location || { placeName: 'Chennai Hub', lat: 13.0827, lng: 80.2707 },
-    sourceCitation: updates.sourceCitation || 'Direct eyewitness report',
-    durationSeconds: updates.durationSeconds || 15,
-    status: updates.status || 'published',
-    viewCount: updates.viewCount || 0,
-    qualifiedViewCount: updates.qualifiedViewCount || 0,
-    likeCount: updates.likeCount || 0,
-    commentCount: updates.commentCount || 0,
-    shareCount: updates.shareCount || 0,
-    isBreaking: updates.isBreaking || false,
-    adminReviewStatus: updates.adminReviewStatus || 'verified_approved',
-    adminPayoutAmount: updates.adminPayoutAmount || updates.priceAward || 0,
-    priceAward: updates.priceAward || 0,
-    rpmRate: updates.rpmRate || 350,
-    adminBountyAwarded: updates.adminBountyAwarded || 0,
-    adminDisbursedDate: updates.adminDisbursedDate || new Date().toISOString(),
-    adminReviewerDesk: updates.adminReviewerDesk || 'Chennai Bureau Desk',
-    rejectionReason: updates.rejectionReason,
-    createdAt: updates.createdAt || new Date().toISOString()
-  };
-
-  memPosts.unshift(fallbackPost);
-  return res.json({ success: true, data: fallbackPost });
+  return res.status(404).json({ success: false, error: 'Post not found' });
 });
 
 // Toggle / update like count for a video post
@@ -1530,13 +1670,30 @@ apiRouter.post('/videos/reset-cycle', async (req: Request, res: Response) => {
   return res.json({ success: true, userId, currentCycle: nextCycle });
 });
 
-// Delete a video post / citizen dispatch
+// Delete a video post / citizen dispatch (if approved earlier, reverses reward atomically; if pending, 0 points)
 apiRouter.delete('/posts/:id', async (req: Request, res: Response) => {
   const postId = req.params.id as string;
+  const adminCheck = verifyAdminRequest(req);
+
+  // If previously approved & credited, reverse via auditable reversal transaction first
+  try {
+    await rejectOrReversePostWithReward({
+      postId,
+      newReviewStatus: 'rejected',
+      newPostStatus: 'removed',
+      reason: 'Deleted post cleanup',
+      adminEmail: adminCheck.adminEmail || 'system_delete'
+    });
+  } catch {}
 
   memPosts = memPosts.filter((p) => p.id !== postId);
   memSpotlight360Videos = memSpotlight360Videos.filter((v) => v.id !== postId);
   delete memComments[postId];
+
+  const supaHeaders = {
+    apikey: SUPABASE_ANON_KEY,
+    Authorization: `Bearer ${SUPABASE_ANON_KEY}`
+  };
 
   if (hasDb) {
     try {
@@ -1552,6 +1709,16 @@ apiRouter.delete('/posts/:id', async (req: Request, res: Response) => {
       console.warn('[DB Post Delete Error]:', err.message);
     }
   }
+
+  try {
+    await fetch(`${SUPABASE_URL}/rest/v1/comments?post_id=eq.${encodeURIComponent(postId)}`, { method: 'DELETE', headers: supaHeaders }).catch(() => {});
+    await fetch(`${SUPABASE_URL}/rest/v1/video_posts?id=eq.${encodeURIComponent(postId)}`, { method: 'DELETE', headers: supaHeaders });
+    return res.json({
+      success: true,
+      message: 'Post deleted successfully',
+      source: 'supabase_rest'
+    });
+  } catch {}
 
   res.json({
     success: true,
@@ -1573,9 +1740,32 @@ apiRouter.post('/posts/bulk-update', async (req: Request, res: Response) => {
     return res.status(400).json({ success: false, error: `action must be one of: ${validActions.join(', ')}` });
   }
 
-  const now = new Date().toISOString();
+  const adminCheck = verifyAdminRequest(req);
+  if ((action === 'approve' || action === 'reject' || action === 'delete') && !adminCheck.authorized) {
+    return res.status(403).json({
+      success: false,
+      error: adminCheck.reason || 'Admin authorization is required for bulk moderation actions.'
+    });
+  }
+
+  const supaHeaders = {
+    apikey: SUPABASE_ANON_KEY,
+    Authorization: `Bearer ${SUPABASE_ANON_KEY}`
+  };
 
   if (action === 'delete') {
+    for (const id of postIds) {
+      try {
+        await rejectOrReversePostWithReward({
+          postId: id,
+          newReviewStatus: 'rejected',
+          newPostStatus: 'removed',
+          reason: 'Bulk deleted by Admin',
+          adminEmail: adminCheck.adminEmail || 'admin'
+        });
+      } catch {}
+    }
+
     memPosts = memPosts.filter((p) => !postIds.includes(p.id));
     memSpotlight360Videos = memSpotlight360Videos.filter((v) => !postIds.includes(v.id));
     postIds.forEach((id) => delete memComments[id]);
@@ -1596,111 +1786,71 @@ apiRouter.post('/posts/bulk-update', async (req: Request, res: Response) => {
       }
     }
 
-    return res.json({
-      success: true,
-      count: postIds.length,
-      message: `${postIds.length} posts deleted from in-memory store`,
-      source: 'in_memory'
-    });
-  }
-
-  if (action === 'approve') {
-    memPosts = memPosts.map((p) => {
-      if (postIds.includes(p.id)) {
-        return {
-          ...p,
-          status: 'published',
-          adminReviewStatus: 'verified_approved',
-          priceAward: updates.priceAward ?? p.priceAward ?? 100,
-          adminPayoutAmount: updates.adminPayoutAmount ?? p.adminPayoutAmount ?? 100,
-          rpmRate: updates.rpmRate ?? p.rpmRate ?? 350,
-          adminReviewerDesk: updates.adminReviewerDesk || 'Spotlight Bureau Desk',
-          adminDisbursedDate: now
-        };
-      }
-      return p;
-    });
-
-    if (hasDb) {
-      try {
-        await pool.query(
-          `UPDATE video_posts SET
-            status = 'published',
-            admin_review_status = 'verified_approved',
-            price_award = COALESCE($2, price_award, 100),
-            admin_payout_amount = COALESCE($3, admin_payout_amount, 100),
-            rpm_rate = COALESCE($4, rpm_rate, 350),
-            admin_reviewer_desk = $5,
-            admin_disbursed_date = $6
-           WHERE id = ANY($1)`,
-          [
-            postIds,
-            updates.priceAward ?? 100,
-            updates.adminPayoutAmount ?? 100,
-            updates.rpmRate ?? 350,
-            updates.adminReviewerDesk || 'Spotlight Bureau Desk',
-            now
-          ]
-        );
-        return res.json({
-          success: true,
-          count: postIds.length,
-          message: `${postIds.length} posts approved successfully`,
-          source: 'supabase_postgres'
-        });
-      } catch (err: any) {
-        console.warn('[DB Bulk Approve Error]:', err.message);
-      }
+    for (const id of postIds) {
+      await fetch(`${SUPABASE_URL}/rest/v1/comments?post_id=eq.${encodeURIComponent(id)}`, { method: 'DELETE', headers: supaHeaders }).catch(() => {});
+      await fetch(`${SUPABASE_URL}/rest/v1/video_posts?id=eq.${encodeURIComponent(id)}`, { method: 'DELETE', headers: supaHeaders }).catch(() => {});
     }
 
     return res.json({
       success: true,
       count: postIds.length,
-      message: `${postIds.length} posts approved in-memory`,
-      source: 'in_memory'
+      message: `${postIds.length} posts deleted`,
+      source: 'supabase_rest'
+    });
+  }
+
+  if (action === 'approve') {
+    const results: any[] = [];
+    for (const id of postIds) {
+      const r = await approvePostWithReward({
+        postId: id,
+        adminEmail: adminCheck.adminEmail || 'admin@spotlight360.in',
+        adminDesk: updates.adminReviewerDesk || 'Spotlight Bureau Desk',
+        pointsOverride: updates.pointsOverride ? Number(updates.pointsOverride) : null,
+        isBreaking: updates.isBreaking ?? null,
+        rpmRate: updates.rpmRate ?? null
+      });
+      results.push(r);
+      if (r?.success && r?.post) {
+        const mapped = mapPostRow(r.post);
+        const idx = memPosts.findIndex((p) => p.id === id);
+        if (idx >= 0) memPosts[idx] = mapped;
+      }
+    }
+
+    const creditedCount = results.filter((r) => r?.success && !r?.already_credited).length;
+    return res.json({
+      success: true,
+      count: postIds.length,
+      creditedCount,
+      results,
+      message: `${postIds.length} posts approved atomically (${creditedCount} newly credited)`,
+      source: 'supabase_rpc'
     });
   }
 
   if (action === 'reject') {
     const reason = updates.rejectionReason || 'Does not meet editorial guidelines';
-    memPosts = memPosts.map((p) => {
-      if (postIds.includes(p.id)) {
-        return {
-          ...p,
-          status: 'removed',
-          adminReviewStatus: 'rejected',
-          rejectionReason: reason
-        };
-      }
-      return p;
-    });
-
-    if (hasDb) {
-      try {
-        await pool.query(
-          `UPDATE video_posts SET
-            status = 'removed',
-            admin_review_status = 'rejected',
-            rejection_reason = $2
-           WHERE id = ANY($1)`,
-          [postIds, reason]
-        );
-        return res.json({
-          success: true,
-          count: postIds.length,
-          message: `${postIds.length} posts rejected successfully`,
-          source: 'supabase_postgres'
-        });
-      } catch (err: any) {
-        console.warn('[DB Bulk Reject Error]:', err.message);
+    for (const id of postIds) {
+      const r = await rejectOrReversePostWithReward({
+        postId: id,
+        newReviewStatus: 'rejected',
+        newPostStatus: 'removed',
+        reason,
+        adminEmail: adminCheck.adminEmail || 'admin@spotlight360.in'
+      });
+      if (r?.success && r?.post) {
+        const mapped = mapPostRow(r.post);
+        const idx = memPosts.findIndex((p) => p.id === id);
+        if (idx >= 0) memPosts[idx] = mapped;
       }
     }
 
     return res.json({
       success: true,
       count: postIds.length,
-      message: `${postIds.length} posts rejected in-memory`,
-      source: 'in_memory'
+      message: `${postIds.length} posts rejected successfully`,
+      source: 'supabase_rpc'
     });
   }
 
@@ -2126,76 +2276,234 @@ apiRouter.post('/creators', async (req: Request, res: Response) => {
   res.json({ success: true, data: newCreator });
 });
 
-// --- WALLET & TRANSACTIONS ROUTES ---
-apiRouter.get('/wallet', async (req: Request, res: Response) => {
-  const userId = getUserIdFromRequest(req);
-  const supaHeaders = {
-    apikey: SUPABASE_ANON_KEY,
-    Authorization: `Bearer ${SUPABASE_ANON_KEY}`
-  };
-
-  if (userId) {
-    if (hasDb) {
-      try {
-        const wRes = await pool.query('SELECT * FROM wallets WHERE user_id = $1 LIMIT 1', [userId]);
-        if (wRes.rows.length > 0) {
-          const tRes = await pool.query(
-            'SELECT * FROM transactions WHERE wallet_id = $1 ORDER BY created_at DESC',
-            [wRes.rows[0].id]
-          ).catch(() => ({ rows: [] }));
-          return res.json({
-            success: true,
-            data: mapWalletRow(wRes.rows[0]),
-            transactions: (tRes.rows || []).map(mapTransactionRow),
-            source: 'supabase_postgres_user'
-          });
-        }
-      } catch (err: any) {
-        console.warn('[DB User Wallet Error]:', err.message);
-      }
-    }
-
-    // Supabase REST fallback for authenticated user
-    try {
-      const sRes = await fetch(`${SUPABASE_URL}/rest/v1/wallets?user_id=eq.${encodeURIComponent(userId)}&limit=1`, {
-        headers: supaHeaders
-      });
-      if (sRes.ok) {
-        const rows: any = await sRes.json();
-        if (Array.isArray(rows) && rows.length > 0) {
-          return res.json({
-            success: true,
-            data: mapWalletRow(rows[0]),
-            transactions: [],
-            source: 'supabase_rest_user'
-          });
-        }
-      }
-    } catch (err: any) {
-      console.warn('[Supabase REST User Wallet Error]:', err.message);
-    }
+// --- CREATOR REWARD SETTINGS & REPORTS ROUTES ---
+apiRouter.get('/reward-settings', async (_req: Request, res: Response) => {
+  try {
+    const settings = await getCreatorRewardSettings();
+    return res.json({ success: true, data: settings });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load reward settings' });
   }
-
-  // Generic fallback if not logged in
-  if (hasDb) {
-    try {
-      const wRes = await pool.query('SELECT * FROM wallets LIMIT 1');
-      if (wRes.rows.length > 0) {
-        return res.json({
-          success: true,
-          data: mapWalletRow(wRes.rows[0]),
-          transactions: [],
-          source: 'supabase_postgres_default'
-        });
-      }
-    } catch {}
-  }
-  res.json({ success: true, data: memWallet, transactions: memTransactions, source: 'in_memory' });
 });
 
-// User points redemption endpoint with UPI or Bank details
+apiRouter.get('/admin/reward-settings', async (req: Request, res: Response) => {
+  const adminCheck = verifyAdminRequest(req);
+  if (!adminCheck.authorized) {
+    return res.status(403).json({ success: false, error: adminCheck.reason });
+  }
+  try {
+    const settings = await getCreatorRewardSettings();
+    return res.json({ success: true, data: settings });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load reward settings' });
+  }
+});
+
+apiRouter.put('/admin/reward-settings', async (req: Request, res: Response) => {
+  const adminCheck = verifyAdminRequest(req);
+  if (!adminCheck.authorized) {
+    return res.status(403).json({ success: false, error: adminCheck.reason });
+  }
+  try {
+    const {
+      pointsPerVideo,
+      conversionPoints,
+      conversionAmountInr,
+      minRedemptionPoints
+    } = req.body || {};
+
+    const updated = await updateCreatorRewardSettings({
+      pointsPerVideo,
+      conversionPoints,
+      conversionAmountInr,
+      minRedemptionPoints,
+      updatedBy: adminCheck.adminEmail || 'admin'
+    });
+
+    return res.json({
+      success: true,
+      data: updated,
+      message: `Reward settings saved: ${updated.pointsPerVideo} points/video, ${updated.conversionPoints} points = ₹${updated.conversionAmountInr}`
+    });
+  } catch (err: any) {
+    return res.status(400).json({ success: false, error: err?.message || 'Invalid reward settings' });
+  }
+});
+
+apiRouter.get('/admin/reward-reports', async (req: Request, res: Response) => {
+  const adminCheck = verifyAdminRequest(req);
+  if (!adminCheck.authorized) {
+    return res.status(403).json({ success: false, error: adminCheck.reason });
+  }
+  try {
+    const report = await getAdminRewardReports();
+    return res.json({ success: true, data: report });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load reward reports' });
+  }
+});
+
+apiRouter.post('/admin/posts/:id/approve', async (req: Request, res: Response) => {
+  const adminCheck = verifyAdminRequest(req);
+  if (!adminCheck.authorized) {
+    return res.status(403).json({ success: false, error: adminCheck.reason });
+  }
+  const postId = req.params.id as string;
+  const {
+    adminDesk,
+    pointsOverride,
+    bountyPoints,
+    isBreaking,
+    rpmRate,
+    sourceCitation,
+    location
+  } = req.body || {};
+
+  try {
+    const result = await approvePostWithReward({
+      postId,
+      adminEmail: adminCheck.adminEmail || 'admin@spotlight360.in',
+      adminDesk: adminDesk || 'Chennai & Tiruvallur Admin Bureau',
+      pointsOverride: pointsOverride !== undefined && pointsOverride !== null ? Number(pointsOverride) : null,
+      bountyPoints: bountyPoints ? Number(bountyPoints) : 0,
+      isBreaking: isBreaking ?? null,
+      rpmRate: rpmRate !== undefined ? Number(rpmRate) : null,
+      sourceCitation: sourceCitation ?? null,
+      location: location ?? null
+    });
+
+    if (!result?.success) {
+      return res.status(404).json({ success: false, error: result?.error || 'Video post not found' });
+    }
+
+    const mappedPost = mapPostRow(result.post);
+    const idx = memPosts.findIndex((p) => p.id === postId);
+    if (idx >= 0) memPosts[idx] = mappedPost;
+    else memPosts.unshift(mappedPost);
+
+    return res.json({
+      success: true,
+      alreadyCredited: Boolean(result.already_credited),
+      creditedPoints: Number(result.credited_points || 0),
+      rewardAmountInr: Number(result.reward_amount_inr || 0),
+      data: mappedPost,
+      wallet: result.wallet ? mapWalletRowFull(result.wallet) : undefined,
+      transaction: result.transaction ? mapRewardTransactionRow(result.transaction) : undefined,
+      message: result.already_credited
+        ? 'Video was already approved and credited. Duplicate points prevented.'
+        : `Video approved! Credited ${result.credited_points} points (₹${result.reward_amount_inr}) to creator wallet.`
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Approval failed' });
+  }
+});
+
+apiRouter.post('/admin/posts/:id/reject', async (req: Request, res: Response) => {
+  const adminCheck = verifyAdminRequest(req);
+  if (!adminCheck.authorized) {
+    return res.status(403).json({ success: false, error: adminCheck.reason });
+  }
+  const postId = req.params.id as string;
+  const { reason = 'Rejected by Admin', status = 'rejected', reviewStatus = 'rejected' } = req.body || {};
+
+  try {
+    const result = await rejectOrReversePostWithReward({
+      postId,
+      newReviewStatus: reviewStatus === 'pending_review' ? 'pending_review' : 'rejected',
+      newPostStatus: status,
+      reason,
+      adminEmail: adminCheck.adminEmail || 'admin@spotlight360.in'
+    });
+
+    if (!result?.success) {
+      return res.status(404).json({ success: false, error: result?.error || 'Video post not found' });
+    }
+
+    const mappedPost = mapPostRow(result.post);
+    const idx = memPosts.findIndex((p) => p.id === postId);
+    if (idx >= 0) memPosts[idx] = mappedPost;
+
+    return res.json({
+      success: true,
+      reversed: Boolean(result.reversed),
+      reversedPoints: Number(result.reversed_points || 0),
+      reversedInr: Number(result.reversed_inr || 0),
+      data: mappedPost,
+      wallet: result.wallet ? mapWalletRowFull(result.wallet) : undefined,
+      reversalTransaction: result.reversal_transaction ? mapRewardTransactionRow(result.reversal_transaction) : undefined,
+      message: result.reversed
+        ? `Video rejected and ${result.reversed_points} points (₹${result.reversed_inr}) reversed atomically.`
+        : 'Video marked rejected (0 points credited).'
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Rejection failed' });
+  }
+});
+
+// Strict creator-scoped Wallet & Reward Transactions endpoint
+apiRouter.get('/wallet', async (req: Request, res: Response) => {
+  const authIdentity = getAuthIdentityFromRequest(req);
+  const queryUserId = typeof req.query.userId === 'string' ? req.query.userId.trim() : '';
+
+  if (authIdentity && authIdentity.role !== 'admin' && queryUserId && queryUserId !== authIdentity.id) {
+    return res.status(403).json({
+      success: false,
+      error: 'Access denied: creators can only view their own wallet.'
+    });
+  }
+
+  const effectiveUserId = authIdentity?.role === 'admin' && queryUserId
+    ? queryUserId
+    : authIdentity?.id || queryUserId;
+
+  if (!effectiveUserId) {
+    return res.status(401).json({
+      success: false,
+      error: 'Authentication or creator identity is required to load wallet.'
+    });
+  }
+
+  try {
+    const { wallet, transactions, rewardSettings } = await getCreatorWalletAndLedger(effectiveUserId);
+    return res.json({
+      success: true,
+      data: wallet,
+      transactions,
+      rewardSettings,
+      source: 'supabase_rpc'
+    });
+  } catch (err: any) {
+    console.warn('[GET /wallet Error]:', err?.message || err);
+    const rewardSettings = await getCreatorRewardSettings().catch(() => undefined);
+    const emptyWallet: Wallet = {
+      id: `wal_${effectiveUserId}`,
+      userId: effectiveUserId,
+      balance: 0,
+      lifetimeEarnings: 0,
+      thisMonthEarnings: 0,
+      availablePoints: 0,
+      lifetimePoints: 0,
+      monthlyPoints: 0,
+      availableRewardInr: 0,
+      lifetimeRewardInr: 0,
+      approvedVideosCount: 0,
+      nextPayoutDate: 'Not Scheduled',
+      payoutMethod: 'UPI Direct',
+      qualifiedViewsTotal: 0
+    };
+    return res.json({
+      success: true,
+      data: emptyWallet,
+      transactions: [],
+      rewardSettings,
+      source: 'fallback_zero'
+    });
+  }
+});
+
+// User points redemption endpoint with atomic DB balance deduction & INR calculation
 apiRouter.post('/wallet/redeem', async (req: Request, res: Response) => {
-  const userId = getUserIdFromRequest(req);
+  const authIdentity = getAuthIdentityFromRequest(req);
   const {
     amount,
     methodType = 'upi',
@@ -2205,13 +2513,22 @@ apiRouter.post('/wallet/redeem', async (req: Request, res: Response) => {
     ifscCode,
     bankName,
     phone,
+    userId: bodyUserId,
     userName,
     userHandle,
     userEmail
-  } = req.body;
+  } = req.body || {};
 
-  const pts = Number(amount);
-  if (isNaN(pts) || pts <= 0) {
+  const effectiveUserId = authIdentity?.id || (typeof bodyUserId === 'string' ? bodyUserId : '');
+  if (!effectiveUserId) {
+    return res.status(401).json({ success: false, error: 'Creator authentication is required to redeem points.' });
+  }
+  if (authIdentity && authIdentity.role !== 'admin' && bodyUserId && bodyUserId !== authIdentity.id) {
+    return res.status(403).json({ success: false, error: 'Creators can only redeem points from their own wallet.' });
+  }
+
+  const pts = Math.round(Number(amount));
+  if (!Number.isFinite(pts) || pts <= 0) {
     return res.status(400).json({ success: false, error: 'Invalid redemption points amount' });
   }
 
@@ -2228,161 +2545,37 @@ apiRouter.post('/wallet/redeem', async (req: Request, res: Response) => {
     }
   }
 
-  const supaHeaders = {
-    apikey: SUPABASE_ANON_KEY,
-    Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-    'Content-Type': 'application/json'
-  };
-
   try {
-    let currentWallet: any = null;
-    let effectiveUserId = userId || req.body.userId;
+    const result = await redeemCreatorPointsAtomic({
+      creatorId: effectiveUserId,
+      points: pts,
+      methodType: methodType === 'bank' ? 'bank' : 'upi',
+      upiId: upiId?.trim(),
+      accountHolderName: accountHolderName?.trim(),
+      accountNumber: accountNumber?.trim(),
+      ifscCode: ifscCode?.trim()?.toUpperCase(),
+      bankName: bankName?.trim(),
+      phone: phone?.trim(),
+      userName: userName || 'Creator',
+      userHandle: userHandle || 'creator',
+      userEmail: userEmail || authIdentity?.email || ''
+    });
 
-    if (effectiveUserId) {
-      if (hasDb) {
-        try {
-          const wRes = await pool.query('SELECT * FROM wallets WHERE user_id = $1 LIMIT 1', [effectiveUserId]);
-          if (wRes.rows.length > 0) currentWallet = wRes.rows[0];
-        } catch {}
-      }
-      if (!currentWallet) {
-        try {
-          const sRes = await fetch(`${SUPABASE_URL}/rest/v1/wallets?user_id=eq.${encodeURIComponent(effectiveUserId)}&limit=1`, {
-            headers: supaHeaders
-          });
-          if (sRes.ok) {
-            const rows: any = await sRes.json();
-            if (Array.isArray(rows) && rows.length > 0) currentWallet = rows[0];
-          }
-        } catch {}
-      }
+    if (!result?.success) {
+      return res.status(400).json({ success: false, error: result?.error || 'Redemption failed' });
     }
-
-    // If still no wallet, fallback to in-memory
-    if (!currentWallet && !effectiveUserId) {
-      currentWallet = memWallet;
-    }
-
-    if (!currentWallet) {
-      return res.status(404).json({ success: false, error: 'User wallet not found' });
-    }
-
-    const availableBalance = Number(currentWallet.balance || 0);
-    if (pts > availableBalance) {
-      return res.status(400).json({
-        success: false,
-        error: `Insufficient points balance. Available: ${Math.round(availableBalance)} Pts, requested: ${pts} Pts`
-      });
-    }
-
-    const newBalance = Math.max(0, availableBalance - pts);
-    const redemptionId = `rdm_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-
-    // 1. Deduct balance in DB & Supabase REST
-    if (hasDb && currentWallet.id) {
-      try {
-        await pool.query('UPDATE wallets SET balance = $1, updated_at = NOW() WHERE id = $2', [newBalance, currentWallet.id]);
-      } catch (err: any) {
-        console.warn('[DB Wallet Deduct Error]:', err.message);
-      }
-    }
-    if (currentWallet.id) {
-      try {
-        await fetch(`${SUPABASE_URL}/rest/v1/wallets?id=eq.${encodeURIComponent(currentWallet.id)}`, {
-          method: 'PATCH',
-          headers: supaHeaders,
-          body: JSON.stringify({ balance: newBalance, updated_at: new Date().toISOString() })
-        });
-      } catch {}
-    }
-
-    // 2. Fetch user metadata if not provided
-    let finalUserName = userName || 'Creator';
-    let finalUserHandle = userHandle || 'creator';
-    let finalUserEmail = userEmail || '';
-
-    if ((!finalUserEmail || finalUserName === 'Creator') && effectiveUserId) {
-      try {
-        const uRes = await pool.query('SELECT display_name, handle, email FROM users WHERE id = $1 LIMIT 1', [effectiveUserId]);
-        if (uRes.rows.length > 0) {
-          finalUserName = uRes.rows[0].display_name || finalUserName;
-          finalUserHandle = uRes.rows[0].handle || finalUserHandle;
-          finalUserEmail = uRes.rows[0].email || finalUserEmail;
-        }
-      } catch {}
-    }
-
-    // 3. Insert into redemption_requests
-    const redemptionRow = {
-      id: redemptionId,
-      user_id: effectiveUserId || 'anonymous',
-      user_name: finalUserName,
-      user_handle: finalUserHandle,
-      user_email: finalUserEmail,
-      amount: pts,
-      method_type: methodType,
-      upi_id: methodType === 'upi' ? upiId?.trim() : null,
-      account_holder_name: methodType === 'bank' ? accountHolderName?.trim() : null,
-      account_number: methodType === 'bank' ? accountNumber?.trim() : null,
-      ifsc_code: methodType === 'bank' ? ifscCode?.trim()?.toUpperCase() : null,
-      bank_name: methodType === 'bank' ? bankName?.trim() : null,
-      phone: phone?.trim() || null,
-      status: 'pending',
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString()
-    };
-
-    if (hasDb) {
-      try {
-        await pool.query(
-          `INSERT INTO redemption_requests (
-            id, user_id, user_name, user_handle, user_email, amount,
-            method_type, upi_id, account_holder_name, account_number,
-            ifsc_code, bank_name, phone, status, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW(), NOW())`,
-          [
-            redemptionRow.id,
-            redemptionRow.user_id,
-            redemptionRow.user_name,
-            redemptionRow.user_handle,
-            redemptionRow.user_email,
-            redemptionRow.amount,
-            redemptionRow.method_type,
-            redemptionRow.upi_id,
-            redemptionRow.account_holder_name,
-            redemptionRow.account_number,
-            redemptionRow.ifsc_code,
-            redemptionRow.bank_name,
-            redemptionRow.phone,
-            redemptionRow.status
-          ]
-        );
-      } catch (err: any) {
-        console.warn('[DB Insert Redemption Error]:', err.message);
-      }
-    }
-
-    try {
-      await fetch(`${SUPABASE_URL}/rest/v1/redemption_requests`, {
-        method: 'POST',
-        headers: supaHeaders,
-        body: JSON.stringify(redemptionRow)
-      });
-    } catch (restErr: any) {
-      console.warn('[Supabase REST Insert Redemption Error]:', restErr.message);
-    }
-
-    currentWallet.balance = newBalance;
 
     return res.json({
       success: true,
-      message: `Redemption request of ${pts} points submitted successfully via ${methodType === 'upi' ? 'UPI (' + upiId + ')' : 'Bank Transfer'}`,
-      data: mapWalletRow(currentWallet),
-      redemptionId
+      message: `Redemption request of ${result.points_redeemed} points (₹${result.reward_amount_inr}) submitted successfully via ${methodType === 'upi' ? 'UPI (' + upiId + ')' : 'Bank Transfer'}`,
+      data: result.wallet ? mapWalletRowFull(result.wallet) : undefined,
+      redemptionId: result.redemption_id,
+      rewardAmountInr: Number(result.reward_amount_inr || 0),
+      pointsRedeemed: Number(result.points_redeemed || pts)
     });
   } catch (err: any) {
     console.error('[Redemption Error]:', err);
-    return res.status(500).json({ success: false, error: err.message });
+    return res.status(500).json({ success: false, error: err?.message || 'Redemption failed' });
   }
 });
 

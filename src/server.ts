@@ -7,6 +7,7 @@ import { marketplaceRouter } from './routes/marketplace.js';
 import { testDbConnection } from './config/db.js';
 import { runAuthMigration } from './db/authMigration.js';
 import { runMarketplaceMigration } from './db/marketplaceMigration.js';
+import { runRewardMigration } from './db/rewardMigration.js';
 import { runBlobRepair } from './db/blobRepair.js';
 
 dotenv.config();
@@ -59,6 +60,7 @@ async function ensureDbInitialized() {
         if (connected) {
           await runAuthMigration();
           await runMarketplaceMigration();
+          await runRewardMigration();
         }
       } catch (err: any) {
         console.warn('[Vercel DB Init Warning]:', err.message);
@@ -114,6 +116,7 @@ if (process.env.NODE_ENV !== 'production' || !process.env.VERCEL) {
     if (connected) {
       await runAuthMigration();
       await runMarketplaceMigration();
+      await runRewardMigration();
       await runBlobRepair();
     }
   });

@@ -134,6 +134,23 @@ export interface VideoPost {
   adminDisbursedDate?: string;
   adminReviewerDesk?: string;
   rejectionReason?: string;
+  pointsAwarded?: number;
+  rewardAmountInr?: number;
+  rewardConversionPoints?: number;
+  rewardConversionAmountInr?: number;
+  rewardTransactionId?: string;
+  rewardCredited?: boolean;
+  creditedAt?: string;
+}
+
+export interface CreatorRewardSettings {
+  id: string;
+  pointsPerVideo: number;
+  conversionPoints: number;
+  conversionAmountInr: number;
+  minRedemptionPoints: number;
+  updatedBy?: string;
+  updatedAt?: string;
 }
 
 export interface Wallet {
@@ -142,6 +159,12 @@ export interface Wallet {
   balance: number;
   lifetimeEarnings: number;
   thisMonthEarnings: number;
+  availablePoints?: number;
+  lifetimePoints?: number;
+  monthlyPoints?: number;
+  availableRewardInr?: number;
+  lifetimeRewardInr?: number;
+  approvedVideosCount?: number;
   nextPayoutDate: string;
   payoutMethod: string | null;
   qualifiedViewsTotal: number;
@@ -150,14 +173,21 @@ export interface Wallet {
 export interface Transaction {
   id: string;
   walletId: string;
-  type: 'admin_payout' | 'bounty' | 'earning' | 'payout' | 'tip' | 'adjustment';
+  type: 'admin_payout' | 'bounty' | 'earning' | 'payout' | 'tip' | 'adjustment' | 'video_approval' | 'reversal' | 'redemption';
   amount: number;
   relatedPostId?: string | null;
   relatedPostTitle?: string;
-  status: 'pending' | 'completed' | 'failed';
+  status: 'pending' | 'completed' | 'failed' | 'credited' | 'reversed';
   createdAt: string;
   method?: string;
   adminDesk?: string;
+  pointsCredited?: number;
+  conversionPoints?: number;
+  conversionAmountInr?: number;
+  rewardAmountInr?: number;
+  transactionType?: string;
+  transactionStatus?: string;
+  notes?: string;
 }
 
 export interface AdminStats {
