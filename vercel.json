@@ -11,5 +11,11 @@
       "src": "/(.*)",
       "dest": "src/server.ts"
     }
+  ],
+  "crons": [
+    {
+      "path": "/api/marketplace/cron/expire-ads",
+      "schedule": "0 0 * * *"
+    }
   ]
 }

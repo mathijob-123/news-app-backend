@@ -5114,6 +5114,26 @@ apiRouter.get('/notifications', async (req: Request, res: Response) => {
     }
   }
 
+  try {
+    const supaUrl = process.env.SUPABASE_URL || 'https://xylbmwffyaoojnvrjmlx.supabase.co';
+    const supaKey =
+      process.env.SUPABASE_ANON_KEY ||
+      'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inh5bGJtd2ZmeWFvb2pudnJqbWx4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQ3MTk4MzYsImV4cCI6MjExMDI5NTgzNn0._hBoUkJRX9y84qa9lPnFNFDx5OzidF5hKQ0c3Rft_BQ';
+    const supaRes = await fetch(
+      `${supaUrl}/rest/v1/user_notifications?user_id=eq.${encodeURIComponent(userId)}&order=created_at.desc&limit=50`,
+      { headers: { apikey: supaKey, Authorization: `Bearer ${supaKey}` } }
+    );
+    if (supaRes.ok) {
+      const rows = (await supaRes.json()) as any[];
+      if (Array.isArray(rows) && rows.length > 0) {
+        const mapped = rows
+          .filter((n) => n.id !== 'notif_welcome' && !n.title?.includes('Community Standing Notice'))
+          .map(mapNotificationRow);
+        return res.json({ success: true, count: mapped.length, data: mapped, source: 'supabase_rest' });
+      }
+    }
+  } catch {}
+
   const userNotifs = memNotifications.filter(
     (n) => (n.userId === userId || n.userId === 'all') &&
       n.id !== 'notif_welcome' &&
@@ -5136,6 +5156,18 @@ apiRouter.patch('/notifications/:id/read', async (req: Request, res: Response) =
     }
   }
 
+  try {
+    const supaUrl = process.env.SUPABASE_URL || 'https://xylbmwffyaoojnvrjmlx.supabase.co';
+    const supaKey =
+      process.env.SUPABASE_ANON_KEY ||
+      'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inh5bGJtd2ZmeWFvb2pudnJqbWx4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQ3MTk4MzYsImV4cCI6MjExMDI5NTgzNn0._hBoUkJRX9y84qa9lPnFNFDx5OzidF5hKQ0c3Rft_BQ';
+    await fetch(`${supaUrl}/rest/v1/user_notifications?id=eq.${encodeURIComponent(String(id))}`, {
+      method: 'PATCH',
+      headers: { apikey: supaKey, Authorization: `Bearer ${supaKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ read: true })
+    });
+  } catch {}
+
   res.json({ success: true, id, read: true });
 });
 
@@ -5154,6 +5186,18 @@ apiRouter.post('/notifications/mark-all-read', async (req: Request, res: Respons
       console.warn('[DB mark all read error]:', err.message);
     }
   }
+
+  try {
+    const supaUrl = process.env.SUPABASE_URL || 'https://xylbmwffyaoojnvrjmlx.supabase.co';
+    const supaKey =
+      process.env.SUPABASE_ANON_KEY ||
+      'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inh5bGJtd2ZmeWFvb2pudnJqbWx4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQ3MTk4MzYsImV4cCI6MjExMDI5NTgzNn0._hBoUkJRX9y84qa9lPnFNFDx5OzidF5hKQ0c3Rft_BQ';
+    await fetch(`${supaUrl}/rest/v1/user_notifications?user_id=eq.${encodeURIComponent(userId)}`, {
+      method: 'PATCH',
+      headers: { apikey: supaKey, Authorization: `Bearer ${supaKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ read: true })
+    });
+  } catch {}
 
   res.json({ success: true, message: 'All notifications marked as read' });
 });

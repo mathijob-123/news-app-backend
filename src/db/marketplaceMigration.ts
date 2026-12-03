@@ -203,6 +203,80 @@ export async function runMarketplaceMigration(): Promise<boolean> {
         ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS reports_count INTEGER DEFAULT 0;
         ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS admin_notes TEXT;
         ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS rejection_reason TEXT;
+        ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS address TEXT;
+        ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS admin_edited_data JSONB DEFAULT '{}'::jsonb;
+        ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS approval_status VARCHAR(32) DEFAULT 'PENDING_APPROVAL';
+        ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS payment_status VARCHAR(32) DEFAULT 'PAYMENT_PENDING';
+        ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS package_id VARCHAR(64);
+        ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS package_name VARCHAR(128);
+        ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS ad_price NUMERIC(12, 2);
+        ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS duration_days INTEGER;
+        ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS is_featured BOOLEAN DEFAULT FALSE;
+        ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS submitted_at TIMESTAMPTZ DEFAULT NOW();
+        ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
+        ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS activated_at TIMESTAMPTZ;
+        ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+        ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT FALSE;
+        ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS disabled_reason TEXT;
+        ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS renewal_requested BOOLEAN DEFAULT FALSE;
+        ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS renewal_package_id VARCHAR(64);
+        ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS renewal_notes TEXT;
+        ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS last_edited_at TIMESTAMPTZ;
+        ALTER TABLE real_estate_properties ADD COLUMN IF NOT EXISTS expiry_notified_at TIMESTAMPTZ;
+
+        CREATE TABLE IF NOT EXISTS advertisement_packages (
+          id VARCHAR(64) PRIMARY KEY,
+          package_name VARCHAR(128) NOT NULL,
+          duration_days INTEGER NOT NULL,
+          price NUMERIC(12, 2) NOT NULL,
+          is_featured BOOLEAN DEFAULT FALSE,
+          description TEXT DEFAULT '',
+          status VARCHAR(32) DEFAULT 'ACTIVE',
+          created_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS advertisement_payments (
+          id VARCHAR(64) PRIMARY KEY,
+          advertisement_id VARCHAR(64) NOT NULL REFERENCES real_estate_properties(id) ON DELETE CASCADE,
+          user_id VARCHAR(64),
+          package_id VARCHAR(64),
+          package_name VARCHAR(128),
+          duration_days INTEGER,
+          amount NUMERIC(12, 2) NOT NULL,
+          payment_method VARCHAR(64) NOT NULL DEFAULT 'UPI',
+          transaction_id VARCHAR(128),
+          payment_status VARCHAR(32) NOT NULL DEFAULT 'PAYMENT_PENDING',
+          payment_date TIMESTAMPTZ,
+          notes TEXT,
+          verified_by VARCHAR(128),
+          verified_at TIMESTAMPTZ,
+          created_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS advertisement_audit_logs (
+          id VARCHAR(64) PRIMARY KEY,
+          advertisement_id VARCHAR(64) NOT NULL,
+          actor_id VARCHAR(128),
+          actor_role VARCHAR(32) NOT NULL DEFAULT 'system',
+          action VARCHAR(64) NOT NULL,
+          previous_state JSONB DEFAULT '{}'::jsonb,
+          new_state JSONB DEFAULT '{}'::jsonb,
+          notes TEXT,
+          created_at TIMESTAMPTZ DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS user_notifications (
+          id VARCHAR(64) PRIMARY KEY,
+          user_id VARCHAR(64) NOT NULL,
+          title VARCHAR(255) NOT NULL,
+          message TEXT NOT NULL,
+          type VARCHAR(64) DEFAULT 'info',
+          read BOOLEAN DEFAULT FALSE,
+          metadata JSONB DEFAULT '{}'::jsonb,
+          created_at TIMESTAMPTZ DEFAULT NOW()
+        );
 
         -- Alter marketplace_jobs
         ALTER TABLE marketplace_jobs ADD COLUMN IF NOT EXISTS district VARCHAR(128);

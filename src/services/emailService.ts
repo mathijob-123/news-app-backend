@@ -719,3 +719,35 @@ export async function verifySmtpConnection(): Promise<boolean> {
     }
   }
 }
+
+export async function sendPropertyAdExpiredEmail(params: {
+  to: string;
+  ownerName: string;
+  propertyTitle: string;
+  advertisementId: string;
+  expiresAt?: string | null;
+}): Promise<EmailSendResult> {
+  const expiryStr = params.expiresAt
+    ? new Date(params.expiresAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })
+    : 'now';
+  const esc = (s: string) =>
+    String(s || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  const safeTitle = esc(params.propertyTitle || 'Your property advertisement');
+  const safeOwner = esc(params.ownerName || 'Property Owner');
+  const safeId = esc(params.advertisementId);
+  return sendMailWithFallback({
+    to: params.to,
+    subject: `Advertisement Expired: ${params.propertyTitle || 'Property Listing'} - Spotlight360`,
+    text: `Hello ${params.ownerName || 'Property Owner'},\n\nYour Real Estate advertisement "${params.propertyTitle}" (ID: ${params.advertisementId}) expired on ${expiryStr} and is no longer visible in the public Marketplace.\n\nVisit Spotlight360 -> Marketplace -> Real Estate -> My Real Estate Advertisements to renew your advertisement.\n\nRegards,\nSpotlight360 Team`,
+    html: `<div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px;">
+      <h2 style="color:#ea580c;margin:0 0 12px;">Real Estate Advertisement Expired</h2>
+      <p style="color:#334155;font-size:14px;line-height:1.6;">Hello <strong>${safeOwner}</strong>,</p>
+      <p style="color:#334155;font-size:14px;line-height:1.6;">Your property advertisement <strong>"${safeTitle}"</strong> (ID: <code>${safeId}</code>) expired on <strong>${esc(expiryStr)}</strong> and has been removed from public Real Estate listings.</p>
+      <p style="background:#fff7ed;border:1px solid #fed7aa;padding:12px;border-radius:8px;color:#9a3412;font-size:13px;">Your advertisement has expired. Renew your advertisement from <strong>My Real Estate Advertisements</strong> to display it again.</p>
+      <p style="color:#64748b;font-size:12px;margin-top:20px;">Spotlight360 Real Estate Marketplace &bull; spotlight360.in</p>
+    </div>`
+  });
+}
