@@ -991,38 +991,33 @@ export async function handleReelSharePreview(req: Request, res: Response) {
   let post: VideoPost | null = null;
 
   if (postId) {
-    if (hasDb) {
-      try {
-        const result = await pool.query('SELECT * FROM video_posts WHERE id = $1', [postId]);
-        if (result.rows.length > 0) {
-          post = mapPostRow(result.rows[0]);
+    // Query Supabase REST first with a fast timeout so link preview crawlers (WhatsApp ~2s timeout) never stall on DB pool auth
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 1600);
+      const supaRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/video_posts?id=eq.${encodeURIComponent(postId)}&select=id,headline,caption,location,district,thumbnail_url,media_url,type,duration_seconds&limit=1`,
+        {
+          headers: {
+            apikey: SUPABASE_ANON_KEY,
+            Authorization: `Bearer ${SUPABASE_ANON_KEY}`
+          },
+          signal: controller.signal
         }
-      } catch (err: any) {
-        console.warn('[DB Error handleReelSharePreview]:', err.message);
+      );
+      clearTimeout(timeout);
+      if (supaRes.ok) {
+        const rows = await supaRes.json();
+        if (Array.isArray(rows) && rows.length > 0) {
+          post = mapPostRow(rows[0]);
+        }
       }
+    } catch (err: any) {
+      console.warn('[Supabase REST Fetch Error handleReelSharePreview]:', err?.message || err);
     }
 
     if (!post) {
       post = memPosts.find((p) => p.id === postId) || null;
-    }
-
-    if (!post) {
-      try {
-        const supaRes = await fetch(`${SUPABASE_URL}/rest/v1/video_posts?id=eq.${encodeURIComponent(postId)}&select=*`, {
-          headers: {
-            apikey: SUPABASE_ANON_KEY,
-            Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-          },
-        });
-        if (supaRes.ok) {
-          const rows = await supaRes.json();
-          if (Array.isArray(rows) && rows.length > 0) {
-            post = mapPostRow(rows[0]);
-          }
-        }
-      } catch (err: any) {
-        console.warn('[Supabase REST Fetch Error handleReelSharePreview]:', err.message);
-      }
     }
   }
 
@@ -1084,11 +1079,6 @@ export async function handleReelSharePreview(req: Request, res: Response) {
     publicDomain = 'https://www.spotlight360.in';
   }
 
-  const ua = String(req.headers['user-agent'] || '');
-  const isCrawlerBot = /whatsapp|facebookexternalhit|facebot|meta-externalagent|twitterbot|telegrambot|slackbot|linkedinbot|discordbot|pinterest|googlebot|bingbot|applebot|preview/i.test(
-    ua
-  );
-
   const redirectTarget = `${publicDomain}/?post=${encodeURIComponent(postId || '')}`;
   const canonicalUrl = `${publicDomain}/reel/${encodeURIComponent(postId || '')}`;
 
@@ -1099,22 +1089,28 @@ export async function handleReelSharePreview(req: Request, res: Response) {
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>${escapeHtml(title)}</title>
   <meta name="description" content="${escapeHtml(description)}" />
+  <link rel="icon" type="image/png" href="https://www.spotlight360.in/favicon.png" />
+  <link rel="apple-touch-icon" href="https://www.spotlight360.in/apple-touch-icon.png" />
 
   <!-- Open Graph / WhatsApp / Instagram / Facebook / Telegram -->
   <meta property="og:site_name" content="Spotlight 360" />
-  <meta property="og:type" content="website" />
+  <meta property="og:type" content="video.other" />
   <meta property="og:title" content="${escapeHtml(title)}" />
   <meta property="og:description" content="${escapeHtml(description)}" />
   <meta property="og:url" content="${escapeHtml(canonicalUrl)}" />
   <meta property="og:image" content="${escapeHtml(thumbnailUrl)}" />
   <meta property="og:image:secure_url" content="${escapeHtml(thumbnailUrl)}" />
   <meta property="og:image:type" content="image/jpeg" />
+  <meta property="og:image:width" content="576" />
+  <meta property="og:image:height" content="1024" />
   <meta property="og:image:alt" content="${escapeHtml(headline)}" />
 
   ${mediaUrl ? `
   <meta property="og:video" content="${escapeHtml(mediaUrl)}" />
   <meta property="og:video:secure_url" content="${escapeHtml(mediaUrl)}" />
   <meta property="og:video:type" content="video/mp4" />
+  <meta property="og:video:width" content="576" />
+  <meta property="og:video:height" content="1024" />
   ` : ''}
 
   <!-- Twitter / X Card Tags -->
@@ -1125,7 +1121,6 @@ export async function handleReelSharePreview(req: Request, res: Response) {
   <meta name="twitter:image" content="${escapeHtml(thumbnailUrl)}" />
 
   <link rel="canonical" href="${escapeHtml(canonicalUrl)}" />
-  ${isCrawlerBot ? '' : `<noscript><meta http-equiv="refresh" content="0;url=${escapeHtml(redirectTarget)}" /></noscript>`}
 
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -1241,13 +1236,17 @@ export async function handleReelSharePreview(req: Request, res: Response) {
     }
   </style>
 
-  ${isCrawlerBot ? '' : `<script>
-    try {
-      window.location.replace(${JSON.stringify(redirectTarget)});
-    } catch (e) {
-      window.location.href = ${JSON.stringify(redirectTarget)};
-    }
-  </script>`}
+  <script>
+    (function () {
+      var ua = (navigator && navigator.userAgent) || '';
+      if (/bot|crawl|spider|whatsapp|facebook|meta-external|preview|slurp|telegram|twitter/i.test(ua)) return;
+      try {
+        window.location.replace(${JSON.stringify(redirectTarget)});
+      } catch (e) {
+        window.location.href = ${JSON.stringify(redirectTarget)};
+      }
+    })();
+  </script>
 </head>
 <body>
   <div class="reel-container">
@@ -1271,8 +1270,7 @@ export async function handleReelSharePreview(req: Request, res: Response) {
 </html>`;
 
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  res.setHeader('Vary', 'User-Agent');
-  res.setHeader('Cache-Control', 'public, max-age=120, s-maxage=300');
+  res.setHeader('Cache-Control', 'public, max-age=120, s-maxage=600, stale-while-revalidate=86400');
   res.send(html);
 }
 

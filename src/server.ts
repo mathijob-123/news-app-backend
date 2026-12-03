@@ -70,9 +70,21 @@ async function ensureDbInitialized() {
   return dbInitPromise;
 }
 
-app.use(async (_req, _res, next) => {
+app.use(async (req, _res, next) => {
   if (process.env.VERCEL) {
-    await ensureDbInitialized();
+    const p = req.path || '';
+    const isSharePreview =
+      p.startsWith('/reel/') ||
+      p.startsWith('/r/') ||
+      p.startsWith('/watch/') ||
+      p.startsWith('/share/') ||
+      p.startsWith('/api/reel/') ||
+      p.startsWith('/api/r/') ||
+      p.startsWith('/api/watch/') ||
+      p.startsWith('/api/share/');
+    if (!isSharePreview) {
+      await ensureDbInitialized();
+    }
   }
   next();
 });
