@@ -1044,39 +1044,52 @@ export async function handleReelSharePreview(req: Request, res: Response) {
 
   const title = `🎬 ${headline} | Spotlight 360`;
   const description = `📍 ${locationText} • Watch verified hyperlocal news reel on Spotlight 360`;
-  const thumbnailUrl =
+  const rawThumb =
     post?.thumbnailUrl && !post.thumbnailUrl.startsWith('blob:')
       ? post.thumbnailUrl
-      : 'https://images.unsplash.com/photo-1585829365295-ab7cd400c167?w=1080&auto=format&fit=crop';
+      : post?.type === 'image' && post?.mediaUrl && !post.mediaUrl.startsWith('blob:')
+        ? post.mediaUrl
+        : 'https://images.unsplash.com/photo-1585829365295-ab7cd400c167?w=1080&auto=format&fit=crop';
+  const thumbnailUrl = rawThumb;
   const mediaUrl = post?.mediaUrl && !post.mediaUrl.startsWith('blob:') ? post.mediaUrl : '';
 
-  // Dynamically resolve the public canonical domain for Open Graph tags, canonical link, and redirection
+  // Dynamically resolve the public canonical domain (always prefer spotlight360.in over internal vercel.app URLs)
   let publicDomain = '';
 
-  // 1. Check CUSTOM_DOMAIN or FRONTEND_URL environment variables
-  if (process.env.CUSTOM_DOMAIN && process.env.CUSTOM_DOMAIN.trim()) {
+  if (process.env.CUSTOM_DOMAIN && process.env.CUSTOM_DOMAIN.trim() && !process.env.CUSTOM_DOMAIN.includes('vercel.app')) {
     publicDomain = process.env.CUSTOM_DOMAIN.trim().replace(/\/+$/, '');
-  } else if (process.env.FRONTEND_URL && process.env.FRONTEND_URL.trim()) {
-    publicDomain = process.env.FRONTEND_URL.trim().replace(/\/+$/, '');
   }
 
-  // 2. Dynamically extract from incoming request host headers (Vercel rewrites forward x-forwarded-host)
   if (!publicDomain) {
     const rawForwarded = (req.headers['x-forwarded-host'] as string) || '';
-    const hostHeader = (rawForwarded.split(',')[0] || (req.headers.host as string) || '').trim();
+    const hostHeader = (rawForwarded.split(',')[0] || (req.headers.host as string) || '').trim().toLowerCase();
     const proto = ((req.headers['x-forwarded-proto'] as string) || 'https').split(',')[0].trim();
 
-    if (hostHeader && !hostHeader.includes('localhost') && !hostHeader.includes('127.0.0.1')) {
-      publicDomain = `${proto}://${hostHeader}`;
+    if (
+      hostHeader &&
+      !hostHeader.includes('localhost') &&
+      !hostHeader.includes('127.0.0.1') &&
+      !hostHeader.includes('vercel.app')
+    ) {
+      const normalizedHost = hostHeader === 'spotlight360.in' ? 'www.spotlight360.in' : hostHeader;
+      publicDomain = `${proto}://${normalizedHost}`;
     }
   }
 
-  // 3. Fallback default
-  if (!publicDomain) {
-    publicDomain = 'https://news-app-frontend-mathis-projects-a3546874.vercel.app';
+  if (!publicDomain && process.env.FRONTEND_URL && process.env.FRONTEND_URL.trim() && !process.env.FRONTEND_URL.includes('vercel.app')) {
+    publicDomain = process.env.FRONTEND_URL.trim().replace(/\/+$/, '');
   }
 
-  const redirectTarget = `${publicDomain}?post=${encodeURIComponent(postId || '')}`;
+  if (!publicDomain) {
+    publicDomain = 'https://www.spotlight360.in';
+  }
+
+  const ua = String(req.headers['user-agent'] || '');
+  const isCrawlerBot = /whatsapp|facebookexternalhit|facebot|meta-externalagent|twitterbot|telegrambot|slackbot|linkedinbot|discordbot|pinterest|googlebot|bingbot|applebot|preview/i.test(
+    ua
+  );
+
+  const redirectTarget = `${publicDomain}/?post=${encodeURIComponent(postId || '')}`;
   const canonicalUrl = `${publicDomain}/reel/${encodeURIComponent(postId || '')}`;
 
   const html = `<!DOCTYPE html>
@@ -1085,28 +1098,23 @@ export async function handleReelSharePreview(req: Request, res: Response) {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>${escapeHtml(title)}</title>
+  <meta name="description" content="${escapeHtml(description)}" />
 
   <!-- Open Graph / WhatsApp / Instagram / Facebook / Telegram -->
   <meta property="og:site_name" content="Spotlight 360" />
-  <meta property="og:type" content="video.other" />
+  <meta property="og:type" content="website" />
   <meta property="og:title" content="${escapeHtml(title)}" />
   <meta property="og:description" content="${escapeHtml(description)}" />
   <meta property="og:url" content="${escapeHtml(canonicalUrl)}" />
-  
-  <!-- Video Thumbnail (1080x1920 Reel Format) -->
   <meta property="og:image" content="${escapeHtml(thumbnailUrl)}" />
   <meta property="og:image:secure_url" content="${escapeHtml(thumbnailUrl)}" />
   <meta property="og:image:type" content="image/jpeg" />
-  <meta property="og:image:width" content="1080" />
-  <meta property="og:image:height" content="1920" />
   <meta property="og:image:alt" content="${escapeHtml(headline)}" />
 
   ${mediaUrl ? `
   <meta property="og:video" content="${escapeHtml(mediaUrl)}" />
   <meta property="og:video:secure_url" content="${escapeHtml(mediaUrl)}" />
   <meta property="og:video:type" content="video/mp4" />
-  <meta property="og:video:width" content="1080" />
-  <meta property="og:video:height" content="1920" />
   ` : ''}
 
   <!-- Twitter / X Card Tags -->
@@ -1116,9 +1124,8 @@ export async function handleReelSharePreview(req: Request, res: Response) {
   <meta name="twitter:description" content="${escapeHtml(description)}" />
   <meta name="twitter:image" content="${escapeHtml(thumbnailUrl)}" />
 
-  <!-- Instant Browser Redirect to Spotlight 360 App -->
-  <meta http-equiv="refresh" content="0;url=${escapeHtml(redirectTarget)}" />
-  <link rel="canonical" href="${escapeHtml(redirectTarget)}" />
+  <link rel="canonical" href="${escapeHtml(canonicalUrl)}" />
+  ${isCrawlerBot ? '' : `<noscript><meta http-equiv="refresh" content="0;url=${escapeHtml(redirectTarget)}" /></noscript>`}
 
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -1234,13 +1241,13 @@ export async function handleReelSharePreview(req: Request, res: Response) {
     }
   </style>
 
-  <script>
+  ${isCrawlerBot ? '' : `<script>
     try {
       window.location.replace(${JSON.stringify(redirectTarget)});
     } catch (e) {
       window.location.href = ${JSON.stringify(redirectTarget)};
     }
-  </script>
+  </script>`}
 </head>
 <body>
   <div class="reel-container">
@@ -1264,7 +1271,8 @@ export async function handleReelSharePreview(req: Request, res: Response) {
 </html>`;
 
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  res.setHeader('Cache-Control', 'public, max-age=300, s-maxage=3600');
+  res.setHeader('Vary', 'User-Agent');
+  res.setHeader('Cache-Control', 'public, max-age=120, s-maxage=300');
   res.send(html);
 }
 
