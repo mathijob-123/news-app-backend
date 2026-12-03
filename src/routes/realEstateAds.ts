@@ -84,7 +84,8 @@ realEstateAdsRouter.get('/properties', async (req: Request, res: Response) => {
       properties = properties.filter((p) => {
         const lt = String(p.listingType || '').toLowerCase().trim();
         if (target === 'sell' || target === 'buy') return lt === 'sell' || lt === 'buy';
-        if (target === 'lease' || target === 'rent') return lt === 'lease' || lt === 'rent';
+        if (target === 'rent') return lt === 'rent';
+        if (target === 'lease') return lt === 'lease';
         return lt === target;
       });
     }
@@ -169,12 +170,15 @@ realEstateAdsRouter.post('/properties', async (req: Request, res: Response) => {
     }
 
     const rawListingType = String(body.listingType || 'Sell').trim();
+    const ltLower = rawListingType.toLowerCase();
     const normalizedListingType =
-      rawListingType.toLowerCase() === 'rent'
-        ? 'Lease'
-        : rawListingType.toLowerCase() === 'buy'
-          ? 'Sell'
-          : rawListingType;
+      ltLower === 'rent'
+        ? 'Rent'
+        : ltLower === 'lease'
+          ? 'Lease'
+          : ltLower === 'buy' || ltLower === 'sell'
+            ? 'Sell'
+            : rawListingType;
 
     const propertyId =
       body.id && typeof body.id === 'string' && body.id.startsWith('prop_')
@@ -184,8 +188,21 @@ realEstateAdsRouter.post('/properties', async (req: Request, res: Response) => {
     const photos = Array.isArray(body.photos) ? body.photos : [];
     const videos = Array.isArray(body.videos) ? body.videos : [];
     const images = Array.isArray(body.images) && body.images.length > 0 ? body.images : photos;
-    const effectiveOwnerId = actor?.id || (body.sellerId && body.sellerId !== 'current_user' ? String(body.sellerId) : null);
     const effectiveEmail = actor?.email || (body.email ? String(body.email).trim().toLowerCase() : null);
+    let effectiveOwnerId = actor?.id || (body.sellerId && body.sellerId !== 'current_user' ? String(body.sellerId) : null);
+
+    // If JWT wasn't decoded (e.g. REST session or contact email matched a registered user), resolve seller_id by email
+    if (!effectiveOwnerId && effectiveEmail) {
+      try {
+        const uRes = await supabaseRest(`users?email=ilike.${encodeURIComponent(effectiveEmail)}&select=id&limit=1`);
+        if (uRes.ok) {
+          const uRows = (await uRes.json()) as any[];
+          if (Array.isArray(uRows) && uRows[0]?.id) {
+            effectiveOwnerId = String(uRows[0].id);
+          }
+        }
+      } catch {}
+    }
 
     const ownerObj = {
       ...(typeof body.owner === 'object' && body.owner ? body.owner : {}),
@@ -212,7 +229,7 @@ realEstateAdsRouter.post('/properties', async (req: Request, res: Response) => {
       title,
       price,
       numeric_price: parseFloat(String(body.numericPrice ?? (price.replace(/\D/g, '') || '0'))),
-      price_unit: body.priceUnit || (normalizedListingType === 'Lease' ? 'month' : 'total'),
+      price_unit: body.priceUnit || (normalizedListingType === 'Rent' || normalizedListingType === 'Lease' ? 'month' : 'total'),
       listing_type: normalizedListingType,
       property_category: body.propertyCategory || 'Residential',
       property_type: body.propertyType || 'Apartment',
@@ -302,23 +319,38 @@ realEstateAdsRouter.post('/properties', async (req: Request, res: Response) => {
 realEstateAdsRouter.get('/my-properties', async (req: Request, res: Response) => {
   try {
     const actor = extractAuthUser(req);
-    if (!actor) {
+    const localIdsRaw = typeof req.query.ids === 'string' ? req.query.ids : '';
+    const localIds = localIdsRaw
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => /^prop_[a-zA-Z0-9_-]+$/.test(s))
+      .slice(0, 30);
+
+    if (!actor && localIds.length === 0) {
       return res.status(401).json({ success: false, error: 'Authentication required' });
     }
 
     await enforceOverduePropertyExpiries();
 
     const orFilters: string[] = [];
-    if (actor.id) orFilters.push(`seller_id.eq.${actor.id}`);
-    if (actor.email) orFilters.push(`email.ilike.${actor.email}`);
+    if (actor?.id) orFilters.push(`seller_id.eq.${actor.id}`);
+    if (actor?.email) orFilters.push(`email.ilike.${actor.email}`);
+    if (localIds.length > 0) {
+      orFilters.push(`id.in.(${localIds.join(',')})`);
+    }
 
-    const filterQuery = orFilters.length > 0 ? `or=(${orFilters.join(',')})` : `seller_id=eq.${encodeURIComponent(actor.id)}`;
+    const filterQuery = `or=(${orFilters.join(',')})`;
     const supaRes = await supabaseRest(`real_estate_properties?${filterQuery}&order=submitted_at.desc,created_at.desc`);
     if (!supaRes.ok) {
       throw new Error(`Failed to fetch user properties: ${supaRes.status}`);
     }
 
-    const rows = ((await supaRes.json()) as any[]) || [];
+    const rawRows = ((await supaRes.json()) as any[]) || [];
+    // If unauthenticated fallback via local IDs only, only show rows that aren't claimed by a different registered user
+    const rows = actor
+      ? rawRows
+      : rawRows.filter((r) => !r.seller_id);
+
     const adIds = rows.map((r) => r.id);
     const payments = await fetchPaymentsByAdIds(adIds);
     const paymentsByAd = new Map<string, any[]>();
@@ -329,7 +361,7 @@ realEstateAdsRouter.get('/my-properties', async (req: Request, res: Response) =>
     }
 
     let notifications: any[] = [];
-    if (actor.id) {
+    if (actor?.id) {
       const notifRes = await supabaseRest(
         `user_notifications?user_id=eq.${encodeURIComponent(actor.id)}&type=eq.ad_expired&order=created_at.desc&limit=20`
       );
@@ -340,7 +372,7 @@ realEstateAdsRouter.get('/my-properties', async (req: Request, res: Response) =>
     }
 
     const ads = rows.map((row) => ({
-      ...formatPropertyRecord(row, true),
+      ...formatPropertyRecord(row, Boolean(actor)),
       payments: paymentsByAd.get(row.id) || []
     }));
 
@@ -396,7 +428,8 @@ async function handleOwnerEditProperty(req: Request, res: Response, adId: string
     if (body.propertyType !== undefined) updates.property_type = body.propertyType;
     if (body.listingType !== undefined) {
       const lt = String(body.listingType).trim();
-      updates.listing_type = lt.toLowerCase() === 'rent' ? 'Lease' : lt.toLowerCase() === 'buy' ? 'Sell' : lt;
+      const l = lt.toLowerCase();
+      updates.listing_type = l === 'rent' ? 'Rent' : l === 'lease' ? 'Lease' : (l === 'buy' || l === 'sell') ? 'Sell' : lt;
     }
     if (body.price !== undefined) {
       updates.price = String(body.price).trim();
