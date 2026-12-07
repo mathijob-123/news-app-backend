@@ -4,10 +4,12 @@ import dotenv from 'dotenv';
 import { apiRouter, handleReelSharePreview } from './routes/api.js';
 import { authRouter } from './routes/auth.js';
 import { marketplaceRouter } from './routes/marketplace.js';
+import { newsFeedRouter } from './routes/newsFeed.js';
 import { testDbConnection } from './config/db.js';
 import { runAuthMigration } from './db/authMigration.js';
 import { runMarketplaceMigration } from './db/marketplaceMigration.js';
 import { runRewardMigration } from './db/rewardMigration.js';
+import { runNewsFeedMigration } from './db/newsFeedMigration.js';
 import { runBlobRepair } from './db/blobRepair.js';
 
 dotenv.config();
@@ -61,6 +63,7 @@ async function ensureDbInitialized() {
           await runAuthMigration();
           await runMarketplaceMigration();
           await runRewardMigration();
+          await runNewsFeedMigration();
         }
       } catch (err: any) {
         console.warn('[Vercel DB Init Warning]:', err.message);
@@ -94,6 +97,9 @@ app.use('/api/auth', authRouter);
 
 // Mount Marketplace routes under /api/marketplace
 app.use('/api/marketplace', marketplaceRouter);
+
+// Mount Advanced News Feed routes under /api/news
+app.use('/api/news', newsFeedRouter);
 
 // Mount core API routes under /api
 app.use('/api', apiRouter);
