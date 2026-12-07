@@ -241,14 +241,108 @@ export function computeTrendingScore(row: any, activeLocation?: string, activeDi
   return (views + featuredBoost + breakingBoost + recencyBoost + areaBoost) / gravity;
 }
 
+export interface NewsLocationDTO {
+  id: string;
+  name: string;
+  slug: string;
+  district: string;
+  state: string;
+  isActive: boolean;
+  displayOrder: number;
+  createdAt?: string;
+}
+
+export const DEFAULT_NEWS_LOCATIONS: NewsLocationDTO[] = [
+  { id: 'loc_ponneri', name: 'Ponneri', slug: 'ponneri', district: 'Tiruvallur', state: 'Tamil Nadu', isActive: true, displayOrder: 1 },
+  { id: 'loc_tiruvallur', name: 'Tiruvallur', slug: 'tiruvallur', district: 'Tiruvallur', state: 'Tamil Nadu', isActive: true, displayOrder: 2 },
+  { id: 'loc_minjur', name: 'Minjur', slug: 'minjur', district: 'Tiruvallur', state: 'Tamil Nadu', isActive: true, displayOrder: 3 },
+  { id: 'loc_gummidipoondi', name: 'Gummidipoondi', slug: 'gummidipoondi', district: 'Tiruvallur', state: 'Tamil Nadu', isActive: true, displayOrder: 4 },
+  { id: 'loc_avadi', name: 'Avadi', slug: 'avadi', district: 'Tiruvallur', state: 'Tamil Nadu', isActive: true, displayOrder: 5 },
+  { id: 'loc_redhills', name: 'Redhills', slug: 'redhills', district: 'Tiruvallur', state: 'Tamil Nadu', isActive: true, displayOrder: 6 },
+  { id: 'loc_poonamallee', name: 'Poonamallee', slug: 'poonamallee', district: 'Tiruvallur', state: 'Tamil Nadu', isActive: true, displayOrder: 7 },
+  { id: 'loc_chennai_central_hub', name: 'Chennai Central Hub', slug: 'chennai_central_hub', district: 'Chennai', state: 'Tamil Nadu', isActive: true, displayOrder: 8 },
+  { id: 'loc_anna_nagar', name: 'Anna Nagar', slug: 'anna_nagar', district: 'Chennai', state: 'Tamil Nadu', isActive: true, displayOrder: 9 }
+];
+
+export function expandLocationTerms(input: string): string[] {
+  const norm = input.trim().toLowerCase();
+  if (!norm) return [];
+  const terms = new Set<string>([norm]);
+  if (norm === 'tiruvallur' || norm === 'thiruvallur') {
+    terms.add('tiruvallur');
+    terms.add('thiruvallur');
+  }
+  if (norm === 'poonamallee' || norm === 'poonamalle') {
+    terms.add('poonamallee');
+    terms.add('poonamalle');
+  }
+  if (norm === 'redhills' || norm === 'red hills') {
+    terms.add('redhills');
+    terms.add('red hills');
+  }
+  if (norm.includes('chennai central')) {
+    terms.add('chennai central hub');
+    terms.add('chennai central');
+    terms.add('chennai');
+  }
+  return Array.from(terms);
+}
+
+export function matchesLocationAlias(queryLoc: string, rowLoc?: string, rowDist?: string): boolean {
+  const qTerms = expandLocationTerms(queryLoc);
+  if (qTerms.length === 0) return true;
+  const rLoc = String(rowLoc || '').toLowerCase();
+  const rDist = String(rowDist || '').toLowerCase();
+  const rLocTerms = expandLocationTerms(rLoc);
+  for (const qt of qTerms) {
+    if (rLoc.includes(qt) || (rDist && rDist.includes(qt) && (qt === 'tiruvallur' || qt === 'thiruvallur' || qt === 'chennai'))) {
+      return true;
+    }
+    if (rLocTerms.some((rt) => rt.includes(qt) || qt.includes(rt))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function formatNewsLocation(row: any): NewsLocationDTO {
+  return {
+    id: row.id,
+    name: row.name,
+    slug: row.slug,
+    district: row.district || 'Tiruvallur',
+    state: row.state || 'Tamil Nadu',
+    isActive: Boolean(row.is_active ?? true),
+    displayOrder: Number(row.display_order ?? 100),
+    createdAt: row.created_at
+  };
+}
+
+export async function fetchNewsLocations(includeInactive = false): Promise<NewsLocationDTO[]> {
+  try {
+    const filter = includeInactive ? '' : '&is_active=eq.true';
+    const res = await supabaseRest(
+      `news_locations?select=*${filter}&order=display_order.asc,name.asc&limit=200`
+    );
+    if (!res.ok) {
+      return includeInactive ? DEFAULT_NEWS_LOCATIONS : DEFAULT_NEWS_LOCATIONS.filter((l) => l.isActive);
+    }
+    const rows = (await res.json()) as any[];
+    if (!rows || rows.length === 0) {
+      return includeInactive ? DEFAULT_NEWS_LOCATIONS : DEFAULT_NEWS_LOCATIONS.filter((l) => l.isActive);
+    }
+    return rows.map(formatNewsLocation);
+  } catch {
+    return includeInactive ? DEFAULT_NEWS_LOCATIONS : DEFAULT_NEWS_LOCATIONS.filter((l) => l.isActive);
+  }
+}
+
 export function buildAreaMatcher(location?: string, district?: string) {
   const loc = (location || '').trim().toLowerCase();
   const dist = (district || '').trim().toLowerCase();
   return (row: any): boolean => {
-    const rLoc = String(row.location || '').toLowerCase();
-    const rDist = String(row.district || '').toLowerCase();
-    if (loc && (rLoc.includes(loc) || loc.includes(rLoc))) return true;
-    if (dist && (rDist.includes(dist) || dist.includes(rDist))) return true;
+    if (loc && matchesLocationAlias(loc, row.location, row.district)) return true;
+    if (dist && matchesLocationAlias(dist, row.district, row.location)) return true;
     return false;
   };
 }
@@ -346,8 +440,8 @@ export function filterAndSortNewsRows(
       if (!rState.includes('tamil nadu')) return false;
     } else if (nav === 'local') {
       const isArea =
-        (loc && (rLoc.includes(loc) || loc.includes(rLoc))) ||
-        (dist && (rDist.includes(dist) || dist.includes(rDist))) ||
+        (loc && matchesLocationAlias(loc, rLoc, rDist)) ||
+        (dist && matchesLocationAlias(dist, rDist, rLoc)) ||
         rCat === 'local news';
       if (!isArea) return false;
     }
@@ -358,8 +452,7 @@ export function filterAndSortNewsRows(
 
     if (loc && nav !== 'local' && !opts.onlyBreaking) {
       // Explicit location pill/filter when selected outside 'Top'
-      const matchesLoc = rLoc.includes(loc) || loc.includes(rLoc) || rDist.includes(loc);
-      if (!matchesLoc) return false;
+      if (!matchesLocationAlias(loc, rLoc, rDist)) return false;
     }
 
     if (dist && !loc) {

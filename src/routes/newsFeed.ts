@@ -9,12 +9,15 @@ import {
   estimateReadingMinutes,
   extractNewsCreatorActor,
   fetchApprovedNewsRows,
+  fetchNewsLocations,
   filterAndSortNewsRows,
   formatNewsCreatorProfile,
+  formatNewsLocation,
   formatPrivateNewsPost,
   formatPublicNewsPost,
   generateUniqueCreatorId,
   logNewsAdminAction,
+  matchesLocationAlias,
   normalizeCategory,
   normalizeLanguage,
   recordNewsViewCount,
@@ -41,7 +44,10 @@ newsFeedRouter.get('/home', async (req: Request, res: Response) => {
     const page = Math.max(1, Number(req.query.page || 1));
     const limit = Math.min(30, Math.max(4, Number(req.query.limit || 10)));
 
-    const allApproved = await fetchApprovedNewsRows(500);
+    const [allApproved, activeDbLocations] = await Promise.all([
+      fetchApprovedNewsRows(500),
+      fetchNewsLocations(false)
+    ]);
 
     // 1. Breaking News: strictly approved & is_breaking = true
     const breakingRows = allApproved
@@ -78,34 +84,38 @@ newsFeedRouter.get('/home', async (req: Request, res: Response) => {
     const start = (page - 1) * limit;
     const pagedLatest = filteredLatest.slice(start, start + limit);
 
-    // 4. More Local Updates (filtered by selected local pill, e.g. Ponneri / Thiruvallur / Chennai)
+    // 4. More Local Updates (filtered by selected local pill using alias-aware matcher)
     const localUpdates = allApproved
       .filter((r) => {
         if (!localChipLocation) return true;
-        const l = localChipLocation.toLowerCase();
-        return (
-          String(r.location || '').toLowerCase().includes(l) ||
-          String(r.district || '').toLowerCase().includes(l)
-        );
+        return matchesLocationAlias(localChipLocation, r.location, r.district);
       })
       .slice(0, 6);
 
-    // Build distinct location quick-pills starting with default hub options
-    const seenLocs = new Set<string>();
+    // Build distinct location quick-pills from DB-configured hubs (+ active user location)
+    const seenLocKeys = new Set<string>();
     const localLocations: string[] = [];
-    for (const seedLoc of [activeLocation || 'Ponneri', 'Ponneri', 'Thiruvallur', 'Chennai']) {
-      const clean = seedLoc.trim();
-      if (clean && !seenLocs.has(clean.toLowerCase())) {
-        seenLocs.add(clean.toLowerCase());
+
+    const addUniqueLocationLabel = (label: string) => {
+      const clean = label.trim();
+      if (!clean) return;
+      const canonical = clean.toLowerCase() === 'thiruvallur' ? 'tiruvallur' : clean.toLowerCase();
+      if (!seenLocKeys.has(canonical)) {
+        seenLocKeys.add(canonical);
         localLocations.push(clean);
       }
+    };
+
+    if (activeLocation) {
+      // Prefer canonical DB casing if activeLocation matches a configured location
+      const matchedDb = activeDbLocations.find((l) =>
+        matchesLocationAlias(activeLocation, l.name)
+      );
+      addUniqueLocationLabel(matchedDb ? matchedDb.name : activeLocation);
     }
-    for (const row of allApproved) {
-      const clean = String(row.location || '').trim();
-      if (clean && !seenLocs.has(clean.toLowerCase()) && localLocations.length < 8) {
-        seenLocs.add(clean.toLowerCase());
-        localLocations.push(clean);
-      }
+
+    for (const locObj of activeDbLocations) {
+      addUniqueLocationLabel(locObj.name);
     }
 
     return res.json({
@@ -115,6 +125,7 @@ newsFeedRouter.get('/home', async (req: Request, res: Response) => {
       latestNews: pagedLatest.map(formatPublicNewsPost),
       localUpdates: localUpdates.map(formatPublicNewsPost),
       localLocations,
+      locationItems: activeDbLocations,
       categories: ALLOWED_NEWS_CATEGORIES,
       pagination: {
         page,
@@ -1220,6 +1231,179 @@ newsFeedRouter.get('/admin/logs', async (req: Request, res: Response) => {
     return res.json({ success: true, logs });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message || 'Failed to fetch logs' });
+  }
+});
+
+// GET /api/news/locations - Public list of active news portal hubs
+newsFeedRouter.get('/locations', async (_req: Request, res: Response) => {
+  try {
+    const locations = await fetchNewsLocations(false);
+    return res.json({ success: true, locations });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message || 'Failed to load locations' });
+  }
+});
+
+// GET /api/news/admin/locations - List all locations for Admin management
+newsFeedRouter.get('/admin/locations', async (req: Request, res: Response) => {
+  const adminCheck = verifyAdminActor(req);
+  if (!adminCheck.authorized) {
+    return res.status(adminCheck.actor ? 403 : 401).json({ success: false, error: adminCheck.reason });
+  }
+
+  try {
+    const locations = await fetchNewsLocations(true);
+    return res.json({ success: true, locations });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message || 'Failed to load admin locations' });
+  }
+});
+
+// POST /api/news/admin/locations - Add a new local news hub/location
+newsFeedRouter.post('/admin/locations', async (req: Request, res: Response) => {
+  const adminCheck = verifyAdminActor(req);
+  if (!adminCheck.authorized) {
+    return res.status(adminCheck.actor ? 403 : 401).json({ success: false, error: adminCheck.reason });
+  }
+
+  try {
+    const cleanName = String(req.body?.name || '').trim();
+    const cleanDistrict = String(req.body?.district || 'Tiruvallur').trim() || 'Tiruvallur';
+    const cleanState = String(req.body?.state || 'Tamil Nadu').trim() || 'Tamil Nadu';
+    const displayOrder = Number(req.body?.displayOrder ?? 100);
+    const isActive = req.body?.isActive !== undefined ? Boolean(req.body.isActive) : true;
+
+    if (cleanName.length < 2) {
+      return res.status(400).json({ success: false, error: 'Location name must be at least 2 characters.' });
+    }
+
+    const dupRes = await supabaseRest(
+      `news_locations?select=id,name&name=ilike.${encodeURIComponent(cleanName)}&limit=1`
+    );
+    if (dupRes.ok) {
+      const existing = (await dupRes.json()) as any[];
+      if (existing && existing.length > 0) {
+        return res.status(409).json({
+          success: false,
+          error: `Location "${existing[0].name}" already exists.`
+        });
+      }
+    }
+
+    const slug = `${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '')}_${Date.now().toString().slice(-4)}`;
+    const nowIso = new Date().toISOString();
+    const locId = `loc_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+
+    const payload = {
+      id: locId,
+      name: cleanName,
+      slug,
+      district: cleanDistrict,
+      state: cleanState,
+      is_active: isActive,
+      display_order: Number.isFinite(displayOrder) ? displayOrder : 100,
+      created_by: adminCheck.adminIdentifier,
+      created_at: nowIso,
+      updated_at: nowIso
+    };
+
+    const insertRes = await supabaseRest('news_locations', {
+      method: 'POST',
+      headers: { Prefer: 'return=representation' },
+      body: JSON.stringify(payload)
+    });
+
+    if (!insertRes.ok) {
+      const errText = await insertRes.text().catch(() => '');
+      return res.status(500).json({ success: false, error: `Failed to add location: ${errText}` });
+    }
+
+    const rows = (await insertRes.json()) as any[];
+    await logNewsAdminAction({
+      adminId: adminCheck.adminIdentifier,
+      action: 'ADMIN_CREATE_LOCATION',
+      remarks: `Added News Location "${cleanName}" (${cleanDistrict}, ${cleanState})`
+    });
+
+    return res.status(201).json({
+      success: true,
+      location: formatNewsLocation(rows[0] || payload)
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message || 'Failed to create location' });
+  }
+});
+
+// PATCH /api/news/admin/locations/:id - Update location details / toggle active
+newsFeedRouter.patch('/admin/locations/:id', async (req: Request, res: Response) => {
+  const adminCheck = verifyAdminActor(req);
+  if (!adminCheck.authorized) {
+    return res.status(adminCheck.actor ? 403 : 401).json({ success: false, error: adminCheck.reason });
+  }
+
+  try {
+    const locId = String(req.params.id);
+    const updates: Record<string, any> = { updated_at: new Date().toISOString() };
+    if (req.body?.name !== undefined) updates.name = String(req.body.name).trim();
+    if (req.body?.district !== undefined) updates.district = String(req.body.district).trim();
+    if (req.body?.state !== undefined) updates.state = String(req.body.state).trim();
+    if (req.body?.displayOrder !== undefined) updates.display_order = Number(req.body.displayOrder);
+    if (req.body?.isActive !== undefined) updates.is_active = Boolean(req.body.isActive);
+
+    const patchRes = await supabaseRest(`news_locations?id=eq.${encodeURIComponent(locId)}`, {
+      method: 'PATCH',
+      headers: { Prefer: 'return=representation' },
+      body: JSON.stringify(updates)
+    });
+
+    if (!patchRes.ok) {
+      const errText = await patchRes.text().catch(() => '');
+      return res.status(500).json({ success: false, error: `Failed to update location: ${errText}` });
+    }
+    const rows = (await patchRes.json()) as any[];
+    if (!rows[0]) {
+      return res.status(404).json({ success: false, error: 'Location not found.' });
+    }
+
+    await logNewsAdminAction({
+      adminId: adminCheck.adminIdentifier,
+      action: 'ADMIN_UPDATE_LOCATION',
+      remarks: `Updated Location "${rows[0].name}" (active=${rows[0].is_active})`
+    });
+
+    return res.json({ success: true, location: formatNewsLocation(rows[0]) });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message || 'Failed to update location' });
+  }
+});
+
+// DELETE /api/news/admin/locations/:id - Remove location
+newsFeedRouter.delete('/admin/locations/:id', async (req: Request, res: Response) => {
+  const adminCheck = verifyAdminActor(req);
+  if (!adminCheck.authorized) {
+    return res.status(adminCheck.actor ? 403 : 401).json({ success: false, error: adminCheck.reason });
+  }
+
+  try {
+    const locId = String(req.params.id);
+    const delRes = await supabaseRest(`news_locations?id=eq.${encodeURIComponent(locId)}`, {
+      method: 'DELETE',
+      headers: { Prefer: 'return=representation' }
+    });
+    const rows = delRes.ok ? ((await delRes.json()) as any[]) : [];
+    if (!rows[0]) {
+      return res.status(404).json({ success: false, error: 'Location not found.' });
+    }
+
+    await logNewsAdminAction({
+      adminId: adminCheck.adminIdentifier,
+      action: 'ADMIN_DELETE_LOCATION',
+      remarks: `Deleted Location "${rows[0].name}"`
+    });
+
+    return res.json({ success: true, deletedId: locId });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message || 'Failed to delete location' });
   }
 });
 

@@ -115,6 +115,25 @@ CREATE TABLE IF NOT EXISTS public.news_admin_logs (
 
 CREATE INDEX IF NOT EXISTS idx_news_admin_logs_created
   ON public.news_admin_logs (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS public.news_locations (
+  id text PRIMARY KEY,
+  name text NOT NULL,
+  slug text NOT NULL UNIQUE,
+  district text NOT NULL DEFAULT 'Tiruvallur',
+  state text NOT NULL DEFAULT 'Tamil Nadu',
+  is_active boolean NOT NULL DEFAULT true,
+  display_order integer NOT NULL DEFAULT 100,
+  created_by text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_news_locations_lower_name
+  ON public.news_locations (lower(name));
+
+CREATE INDEX IF NOT EXISTS idx_news_locations_active_order
+  ON public.news_locations (is_active, display_order ASC, name ASC);
 `;
 
 export async function runNewsFeedMigration(): Promise<void> {
