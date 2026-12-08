@@ -2,6 +2,13 @@ import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import { apiRouter, handleReelSharePreview } from './routes/api.js';
+import {
+  handleJobSharePreview,
+  handleNewsSharePreview,
+  handleProductSharePreview,
+  handleProfileSharePreview,
+  handlePropertySharePreview
+} from './services/sharePreviewService.js';
 import { authRouter } from './routes/auth.js';
 import { marketplaceRouter } from './routes/marketplace.js';
 import { newsFeedRouter } from './routes/newsFeed.js';
@@ -104,8 +111,24 @@ app.use('/api/news', newsFeedRouter);
 // Mount core API routes under /api
 app.use('/api', apiRouter);
 
-// Public Rich Reel Open Graph Preview routes (for WhatsApp, Instagram, Telegram, Twitter)
-app.get(['/reel/:id', '/r/:id', '/watch/:id', '/share/:id'], handleReelSharePreview);
+// Public Rich Open Graph Preview routes (for WhatsApp, Instagram, Telegram, Twitter)
+app.get('/news/:id', handleNewsSharePreview);
+app.get('/user/:id', handleProfileSharePreview);
+app.get('/product/:id', handleProductSharePreview);
+app.get('/property/:id', handlePropertySharePreview);
+app.get('/job/:id', handleJobSharePreview);
+app.get('/share/:id', (req, res) => {
+  const id = String(req.params.id || '').trim();
+  if (id.startsWith('news_')) return handleNewsSharePreview(req, res);
+  if (id.startsWith('prod_')) return handleProductSharePreview(req, res);
+  if (id.startsWith('prop_')) return handlePropertySharePreview(req, res);
+  if (id.startsWith('job_')) return handleJobSharePreview(req, res);
+  if (id.startsWith('usr_') || id.toUpperCase().startsWith('NC-')) {
+    return handleProfileSharePreview(req, res);
+  }
+  return handleReelSharePreview(req, res);
+});
+app.get(['/reel/:id', '/r/:id', '/watch/:id'], handleReelSharePreview);
 
 // Root informational endpoint
 app.get('/', (_req, res) => {

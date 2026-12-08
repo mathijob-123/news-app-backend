@@ -26,6 +26,7 @@ import {
   isSmtpConfigured
 } from '../services/emailService.js';
 import { supabaseRpc } from '../services/realEstateAdsService.js';
+import { fetchSafePublicProfile } from '../services/sharePreviewService.js';
 import {
   CURRENT_USER,
   INITIAL_POSTS,
@@ -1274,6 +1275,19 @@ export async function handleReelSharePreview(req: Request, res: Response) {
   res.setHeader('Cache-Control', 'public, max-age=120, s-maxage=600, stale-while-revalidate=86400');
   res.send(html);
 }
+
+// Public sanitized user/creator profile lookup for shared profile deep links
+apiRouter.get('/users/:id/public', async (req: Request, res: Response) => {
+  try {
+    const profile = await fetchSafePublicProfile(String(req.params.id || ''));
+    if (!profile) {
+      return res.status(404).json({ success: false, error: 'Profile not found.' });
+    }
+    return res.json({ success: true, profile });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load profile' });
+  }
+});
 
 // Reel sharing aliases
 apiRouter.get('/reel/:id', handleReelSharePreview);
