@@ -25,6 +25,7 @@ import {
   sendTestNotificationEmail,
   isSmtpConfigured
 } from '../services/emailService.js';
+import { supabaseRpc } from '../services/realEstateAdsService.js';
 import {
   CURRENT_USER,
   INITIAL_POSTS,
@@ -1559,56 +1560,88 @@ apiRouter.post('/videos/watch', async (req: Request, res: Response) => {
 
   const watchId = `wh_${userId}_${postId}`;
   const now = new Date().toISOString();
+  let viewCount: number | undefined;
+  let incremented = false;
 
-  // A. Supabase REST Upsert (immune to serverless connection issues)
+  // A. Primary path: Atomic Supabase RPC (updates video_watch_history & increments video_posts.view_count reliably in serverless)
   try {
-    await fetch(`${SUPABASE_URL}/rest/v1/video_watch_history`, {
-      method: 'POST',
-      headers: {
-        apikey: SUPABASE_ANON_KEY,
-        Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-        'Content-Type': 'application/json',
-        Prefer: 'resolution=merge-duplicates'
-      },
-      body: JSON.stringify({
-        id: watchId,
-        user_id: userId,
-        post_id: postId,
-        watched_at: now,
-        cycle_number: Number(cycleNumber) || 1
-      })
-    });
-  } catch (supaErr: any) {
-    console.warn('[API /videos/watch Supabase notice]:', supaErr.message);
+    const rpcResult = await supabaseRpc<{ success?: boolean; incremented?: boolean; viewCount?: number }>(
+      'record_video_post_view',
+      {
+        p_post_id: String(postId),
+        p_user_id: String(userId),
+        p_cycle: Number(cycleNumber) || 1
+      }
+    );
+    if (rpcResult && rpcResult.success) {
+      viewCount = Number(rpcResult.viewCount ?? 0);
+      incremented = Boolean(rpcResult.incremented);
+    }
+  } catch (rpcErr: any) {
+    console.warn('[API /videos/watch RPC notice]:', rpcErr?.message || rpcErr);
   }
 
-  // B. Dual-write to DB Pool
-  if (hasDb) {
+  // B. Fallback direct DB Pool when RPC is unavailable (e.g. local PG without RPC)
+  if (viewCount === undefined) {
     try {
-      await pool.query(
-        `INSERT INTO video_watch_history (id, user_id, post_id, watched_at, watch_count, cycle_number)
-         VALUES ($1, $2, $3, NOW(), 1, $4)
-         ON CONFLICT (user_id, post_id)
-         DO UPDATE SET watched_at = NOW(), watch_count = video_watch_history.watch_count + 1, cycle_number = $4`,
-        [watchId, userId, postId, Number(cycleNumber) || 1]
-      );
-      // Increment view_count on video_posts
-      await pool.query(
-        `UPDATE video_posts SET view_count = COALESCE(view_count, 0) + 1, updated_at = NOW() WHERE id = $1`,
-        [postId]
-      );
-    } catch (dbErr: any) {
-      console.warn('[API /videos/watch Pool notice]:', dbErr.message);
+      await fetch(`${SUPABASE_URL}/rest/v1/video_watch_history`, {
+        method: 'POST',
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+          'Content-Type': 'application/json',
+          Prefer: 'resolution=merge-duplicates'
+        },
+        body: JSON.stringify({
+          id: watchId,
+          user_id: userId,
+          post_id: postId,
+          watched_at: now,
+          cycle_number: Number(cycleNumber) || 1
+        })
+      });
+    } catch (supaErr: any) {
+      console.warn('[API /videos/watch Supabase notice]:', supaErr.message);
+    }
+
+    if (hasDb) {
+      try {
+        await pool.query(
+          `INSERT INTO video_watch_history (id, user_id, post_id, watched_at, watch_count, cycle_number)
+           VALUES ($1, $2, $3, NOW(), 1, $4)
+           ON CONFLICT (user_id, post_id)
+           DO UPDATE SET watched_at = NOW(), watch_count = video_watch_history.watch_count + 1, cycle_number = $4`,
+          [watchId, userId, postId, Number(cycleNumber) || 1]
+        );
+        const upd = await pool.query(
+          `UPDATE video_posts SET view_count = COALESCE(view_count, 0) + 1, updated_at = NOW() WHERE id = $1 RETURNING view_count`,
+          [postId]
+        );
+        if (upd.rows?.[0]) {
+          viewCount = Number(upd.rows[0].view_count || 0);
+          incremented = true;
+        }
+      } catch (dbErr: any) {
+        console.warn('[API /videos/watch Pool notice]:', dbErr.message);
+      }
     }
   }
 
   // C. Update in-memory post view count
   const post = memPosts.find((p) => p.id === postId);
   if (post) {
-    post.viewCount = (post.viewCount || 0) + 1;
+    post.viewCount = viewCount !== undefined ? viewCount : (post.viewCount || 0) + 1;
+    if (viewCount === undefined) viewCount = post.viewCount;
   }
 
-  return res.json({ success: true, userId, postId, watchedAt: now });
+  return res.json({
+    success: true,
+    userId,
+    postId,
+    viewCount: viewCount ?? 0,
+    incremented,
+    watchedAt: now
+  });
 });
 
 // 2. Get watch history for user
