@@ -974,6 +974,25 @@ apiRouter.get('/posts/:id', async (req: Request, res: Response) => {
       console.warn('[DB Error]:', err.message);
     }
   }
+  try {
+    const supaRes = await fetch(
+      `${SUPABASE_URL}/rest/v1/video_posts?id=eq.${encodeURIComponent(postId)}&limit=1`,
+      {
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${SUPABASE_ANON_KEY}`
+        }
+      }
+    );
+    if (supaRes.ok) {
+      const rows = await supaRes.json();
+      if (Array.isArray(rows) && rows.length > 0) {
+        return res.json({ success: true, data: mapPostRow(rows[0]) });
+      }
+    }
+  } catch (err: any) {
+    console.warn('[Supabase REST Error GET /posts/:id]:', err.message);
+  }
   const post = memPosts.find((p) => p.id === postId);
   if (!post) {
     return res.status(404).json({ success: false, error: 'Post not found' });
