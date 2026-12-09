@@ -1829,3 +1829,96 @@ authRouter.patch('/profile', async (req: Request, res: Response) => {
     return res.status(500).json({ success: false, error: error.message });
   }
 });
+
+// ==========================================
+// 8. DELETE USER ACCOUNT (Permanent Self-Service Account Deletion)
+// ==========================================
+authRouter.delete('/account', async (req: Request, res: Response) => {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ success: false, error: 'Authentication required to delete account.' });
+    }
+
+    const token = authHeader.split(' ')[1];
+    let decoded: any;
+    try {
+      decoded = jwt.verify(token, JWT_SECRET);
+    } catch {
+      return res.status(401).json({ success: false, error: 'Session expired. Please sign in again before deleting your account.' });
+    }
+
+    const userId = String(decoded?.id || '').trim();
+    if (!userId) {
+      return res.status(400).json({ success: false, error: 'Invalid account session.' });
+    }
+
+    let deletedViaPool = false;
+    let deletedViaRest = false;
+
+    // 1. Delete related records & user via Postgres pool
+    const poolQueries = [
+      'DELETE FROM reward_transactions WHERE creator_id = $1',
+      'DELETE FROM news_posts WHERE user_id = $1 OR creator_id = $1',
+      'DELETE FROM news_creators WHERE user_id = $1 OR creator_id = $1',
+      'DELETE FROM video_posts WHERE creator_id = $1',
+      'DELETE FROM wallets WHERE user_id = $1',
+      'DELETE FROM user_notifications WHERE user_id = $1',
+      'DELETE FROM copyright_strikes WHERE user_id = $1',
+      'DELETE FROM password_reset_tokens WHERE user_id = $1'
+    ];
+    for (const sql of poolQueries) {
+      try {
+        await pool.query(sql, [userId]);
+      } catch {
+        // Optional or missing table is non-fatal
+      }
+    }
+    try {
+      await pool.query('DELETE FROM users WHERE id = $1', [userId]);
+      deletedViaPool = true;
+    } catch (poolErr: any) {
+      console.warn('[Account Delete Pool Warning]:', poolErr?.message || poolErr);
+    }
+
+    // 2. Delete related records & user via Supabase REST
+    const encodedId = encodeURIComponent(userId);
+    const restCleanupEndpoints = [
+      `reward_transactions?creator_id=eq.${encodedId}`,
+      `news_posts?user_id=eq.${encodedId}`,
+      `news_posts?creator_id=eq.${encodedId}`,
+      `news_creators?user_id=eq.${encodedId}`,
+      `news_creators?creator_id=eq.${encodedId}`,
+      `video_posts?creator_id=eq.${encodedId}`,
+      `wallets?user_id=eq.${encodedId}`,
+      `user_notifications?user_id=eq.${encodedId}`,
+      `copyright_strikes?user_id=eq.${encodedId}`,
+      `password_reset_tokens?user_id=eq.${encodedId}`
+    ];
+    for (const endpoint of restCleanupEndpoints) {
+      try {
+        await fetchSupabaseRest(endpoint, { method: 'DELETE' });
+      } catch {
+        // Optional cleanup endpoint failure is non-fatal
+      }
+    }
+    try {
+      await fetchSupabaseRest(`users?id=eq.${encodedId}`, { method: 'DELETE' });
+      deletedViaRest = true;
+    } catch (restErr: any) {
+      console.warn('[Account Delete REST Warning]:', restErr?.message || restErr);
+    }
+
+    if (!deletedViaPool && !deletedViaRest) {
+      return res.status(500).json({ success: false, error: 'Could not delete account from server. Please try again.' });
+    }
+
+    return res.json({
+      success: true,
+      message: 'Your account and associated data have been permanently deleted.'
+    });
+  } catch (error: any) {
+    console.error('[Account Delete Error]:', error);
+    return res.status(500).json({ success: false, error: error.message || 'Failed to delete account' });
+  }
+});
