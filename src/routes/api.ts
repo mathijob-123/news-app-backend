@@ -5268,3 +5268,356 @@ apiRouter.post('/notifications/mark-all-read', async (req: Request, res: Respons
   res.json({ success: true, message: 'All notifications marked as read' });
 });
 
+// ==========================================
+// 22. VIDEO PLAYBACK ERROR MONITORING (ADMIN-ONLY VISIBILITY)
+// ==========================================
+
+interface VideoPlaybackErrorReport {
+  id: string;
+  videoId: string;
+  section: 'Reels' | 'News';
+  mediaUrl: string;
+  errorType: string;
+  errorMessage: string;
+  userId?: string;
+  ownerId?: string;
+  ownerName?: string;
+  ownerHandle?: string;
+  headline?: string;
+  timestamp: string;
+  lastTimestamp?: string;
+  occurrences: number;
+  status: 'open' | 'resolved' | 'removed';
+  resolvedBy?: string;
+  resolvedAt?: string;
+}
+
+const VIDEO_ERRORS_SETTINGS_KEY = 'video_playback_errors_v1';
+let memVideoErrorReports: VideoPlaybackErrorReport[] = [];
+
+async function loadVideoErrorReports(): Promise<VideoPlaybackErrorReport[]> {
+  try {
+    const res = await fetch(
+      `${SUPABASE_URL}/rest/v1/app_settings?key=eq.${VIDEO_ERRORS_SETTINGS_KEY}&select=value&limit=1`,
+      {
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${SUPABASE_ANON_KEY}`
+        }
+      }
+    );
+    if (res.ok) {
+      const rows = await res.json();
+      if (Array.isArray(rows) && rows.length > 0 && Array.isArray(rows[0]?.value)) {
+        memVideoErrorReports = rows[0].value;
+        return memVideoErrorReports;
+      }
+    }
+  } catch (err: any) {
+    console.warn('[Video Errors REST load notice]:', err?.message || err);
+  }
+
+  if (hasDb) {
+    try {
+      const result = await pool.query('SELECT value FROM app_settings WHERE key = $1 LIMIT 1', [
+        VIDEO_ERRORS_SETTINGS_KEY
+      ]);
+      if (result.rows.length > 0 && Array.isArray(result.rows[0]?.value)) {
+        memVideoErrorReports = result.rows[0].value;
+        return memVideoErrorReports;
+      }
+    } catch (err: any) {
+      console.warn('[Video Errors Pool load notice]:', err?.message || err);
+    }
+  }
+
+  return memVideoErrorReports;
+}
+
+async function saveVideoErrorReports(list: VideoPlaybackErrorReport[]): Promise<void> {
+  const trimmed = list.slice(0, 200);
+  memVideoErrorReports = trimmed;
+  const nowIso = new Date().toISOString();
+
+  try {
+    await fetch(`${SUPABASE_URL}/rest/v1/app_settings?on_conflict=key`, {
+      method: 'POST',
+      headers: {
+        apikey: SUPABASE_ANON_KEY,
+        Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+        'Content-Type': 'application/json',
+        Prefer: 'resolution=merge-duplicates,return=representation'
+      },
+      body: JSON.stringify({
+        key: VIDEO_ERRORS_SETTINGS_KEY,
+        value: trimmed,
+        updated_at: nowIso
+      })
+    });
+  } catch (err: any) {
+    console.warn('[Video Errors REST save notice]:', err?.message || err);
+  }
+
+  if (hasDb) {
+    try {
+      await pool.query(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ($1, $2, NOW())
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+        [VIDEO_ERRORS_SETTINGS_KEY, JSON.stringify(trimmed)]
+      );
+    } catch (err: any) {
+      console.warn('[Video Errors Pool save notice]:', err?.message || err);
+    }
+  }
+}
+
+async function resolveVideoOwnerDetails(
+  videoId: string,
+  section: 'Reels' | 'News'
+): Promise<{ ownerId?: string; ownerName?: string; ownerHandle?: string; headline?: string; mediaUrl?: string }> {
+  const localPost = memPosts.find((p) => p.id === videoId);
+  if (localPost) {
+    return {
+      ownerId: localPost.creatorId,
+      ownerName: localPost.creatorName,
+      ownerHandle: localPost.creatorHandle,
+      headline: localPost.headline,
+      mediaUrl: localPost.mediaUrl
+    };
+  }
+
+  try {
+    const vpRes = await fetch(
+      `${SUPABASE_URL}/rest/v1/video_posts?id=eq.${encodeURIComponent(videoId)}&select=id,creator_id,creator_name,creator_handle,headline,media_url&limit=1`,
+      {
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${SUPABASE_ANON_KEY}`
+        }
+      }
+    );
+    if (vpRes.ok) {
+      const rows = await vpRes.json();
+      if (Array.isArray(rows) && rows.length > 0) {
+        const r = rows[0];
+        return {
+          ownerId: r.creator_id || undefined,
+          ownerName: r.creator_name || undefined,
+          ownerHandle: r.creator_handle || undefined,
+          headline: r.headline || undefined,
+          mediaUrl: r.media_url || undefined
+        };
+      }
+    }
+
+    if (section === 'News') {
+      const npRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/news_posts?id=eq.${encodeURIComponent(videoId)}&select=id,user_id,creator_id,author_name,headline,video_url&limit=1`,
+        {
+          headers: {
+            apikey: SUPABASE_ANON_KEY,
+            Authorization: `Bearer ${SUPABASE_ANON_KEY}`
+          }
+        }
+      );
+      if (npRes.ok) {
+        const rows = await npRes.json();
+        if (Array.isArray(rows) && rows.length > 0) {
+          const r = rows[0];
+          return {
+            ownerId: r.creator_id || r.user_id || undefined,
+            ownerName: r.author_name || undefined,
+            headline: r.headline || undefined,
+            mediaUrl: r.video_url || undefined
+          };
+        }
+      }
+    }
+  } catch {}
+
+  return {};
+}
+
+// POST /api/video-errors/report - Silent telemetry from Reels / News players
+apiRouter.post('/video-errors/report', async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const videoId = String(body.videoId || '').trim();
+    const errorType = String(body.errorType || '').trim();
+    if (!videoId || !errorType) {
+      return res.status(400).json({ success: false, error: 'videoId and errorType are required' });
+    }
+
+    const section: 'Reels' | 'News' = body.section === 'News' ? 'News' : 'Reels';
+    const nowIso = body.timestamp ? String(body.timestamp) : new Date().toISOString();
+    const reqUserId = getUserIdFromRequest(req) || (body.userId ? String(body.userId).trim() : undefined);
+
+    let ownerId = body.ownerId ? String(body.ownerId).trim() : undefined;
+    let ownerName = body.ownerName ? String(body.ownerName).trim() : undefined;
+    let ownerHandle = body.ownerHandle ? String(body.ownerHandle).trim() : undefined;
+    let headline = body.headline ? String(body.headline).trim() : undefined;
+    let mediaUrl = body.mediaUrl ? String(body.mediaUrl).trim() : '';
+
+    if (!ownerId || !ownerName || !headline || !mediaUrl) {
+      const enriched = await resolveVideoOwnerDetails(videoId, section);
+      ownerId = ownerId || enriched.ownerId;
+      ownerName = ownerName || enriched.ownerName;
+      ownerHandle = ownerHandle || enriched.ownerHandle;
+      headline = headline || enriched.headline;
+      mediaUrl = mediaUrl || enriched.mediaUrl || '';
+    }
+
+    const existingList = await loadVideoErrorReports();
+    const nowMs = Date.now();
+    const dedupeIdx = existingList.findIndex(
+      (item) =>
+        item.videoId === videoId &&
+        item.section === section &&
+        item.status === 'open' &&
+        nowMs - new Date(item.lastTimestamp || item.timestamp).getTime() < 5 * 60 * 1000
+    );
+
+    let reportId: string;
+    let updatedList: VideoPlaybackErrorReport[];
+
+    if (dedupeIdx >= 0) {
+      const existing = existingList[dedupeIdx];
+      reportId = existing.id;
+      const updatedItem: VideoPlaybackErrorReport = {
+        ...existing,
+        errorType,
+        errorMessage: String(body.errorMessage || existing.errorMessage || '').slice(0, 500),
+        mediaUrl: mediaUrl || existing.mediaUrl,
+        userId: reqUserId || existing.userId,
+        ownerId: ownerId || existing.ownerId,
+        ownerName: ownerName || existing.ownerName,
+        ownerHandle: ownerHandle || existing.ownerHandle,
+        headline: headline || existing.headline,
+        lastTimestamp: nowIso,
+        occurrences: (existing.occurrences || 1) + 1
+      };
+      updatedList = [updatedItem, ...existingList.filter((_, idx) => idx !== dedupeIdx)];
+    } else {
+      reportId = `verr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const newReport: VideoPlaybackErrorReport = {
+        id: reportId,
+        videoId,
+        section,
+        mediaUrl,
+        errorType,
+        errorMessage: String(body.errorMessage || 'Video playback failed').slice(0, 500),
+        userId: reqUserId,
+        ownerId,
+        ownerName,
+        ownerHandle,
+        headline,
+        timestamp: nowIso,
+        lastTimestamp: nowIso,
+        occurrences: 1,
+        status: 'open'
+      };
+      updatedList = [newReport, ...existingList];
+    }
+
+    await saveVideoErrorReports(updatedList);
+    return res.json({ success: true, reportId });
+  } catch (err: any) {
+    console.warn('[POST /video-errors/report notice]:', err?.message || err);
+    return res.status(500).json({ success: false, error: 'Failed to record report' });
+  }
+});
+
+// GET /api/admin/video-errors - Admin-only playback failure reports
+apiRouter.get('/admin/video-errors', async (req: Request, res: Response) => {
+  const adminCheck = verifyAdminRequest(req);
+  if (!adminCheck.authorized) {
+    return res.status(403).json({ success: false, error: adminCheck.reason || 'Admin authorization required' });
+  }
+
+  const reports = await loadVideoErrorReports();
+  const statusFilter = String(req.query.status || 'all').toLowerCase();
+  const sectionFilter = String(req.query.section || 'all');
+
+  const filtered = reports.filter((r) => {
+    if (statusFilter !== 'all' && r.status !== statusFilter) return false;
+    if (sectionFilter !== 'all' && r.section !== sectionFilter) return false;
+    return true;
+  });
+
+  const openCount = reports.filter((r) => r.status === 'open').length;
+  return res.json({
+    success: true,
+    count: filtered.length,
+    openCount,
+    data: filtered
+  });
+});
+
+// PATCH /api/admin/video-errors/:id - Admin review action: restore, remove, or dismiss
+apiRouter.patch('/admin/video-errors/:id', async (req: Request, res: Response) => {
+  const adminCheck = verifyAdminRequest(req);
+  if (!adminCheck.authorized) {
+    return res.status(403).json({ success: false, error: adminCheck.reason || 'Admin authorization required' });
+  }
+
+  const reportId = String(req.params.id || '').trim();
+  const action = String(req.body?.action || '').trim().toLowerCase();
+  if (!reportId || !['restore', 'remove', 'dismiss'].includes(action)) {
+    return res.status(400).json({ success: false, error: 'Valid report id and action (restore|remove|dismiss) required' });
+  }
+
+  const reports = await loadVideoErrorReports();
+  const target = reports.find((r) => r.id === reportId);
+  if (!target) {
+    return res.status(404).json({ success: false, error: 'Video error report not found' });
+  }
+
+  const nowIso = new Date().toISOString();
+  let updatedList: VideoPlaybackErrorReport[];
+
+  if (action === 'dismiss') {
+    updatedList = reports.filter((r) => r.id !== reportId);
+  } else {
+    if (action === 'remove' && target.videoId) {
+      const supaHeaders = {
+        apikey: SUPABASE_ANON_KEY,
+        Authorization: `Bearer ${SUPABASE_ANON_KEY}`
+      };
+      memPosts = memPosts.filter((p) => p.id !== target.videoId);
+      if (hasDb) {
+        try {
+          await pool.query('DELETE FROM comments WHERE post_id = $1', [target.videoId]);
+          await pool.query('DELETE FROM video_posts WHERE id = $1', [target.videoId]);
+          await pool.query('DELETE FROM news_posts WHERE id = $1', [target.videoId]);
+        } catch {}
+      }
+      try {
+        await fetch(`${SUPABASE_URL}/rest/v1/video_posts?id=eq.${encodeURIComponent(target.videoId)}`, {
+          method: 'DELETE',
+          headers: supaHeaders
+        });
+        await fetch(`${SUPABASE_URL}/rest/v1/news_posts?id=eq.${encodeURIComponent(target.videoId)}`, {
+          method: 'DELETE',
+          headers: supaHeaders
+        });
+      } catch {}
+    }
+
+    const nextStatus: 'resolved' | 'removed' = action === 'remove' ? 'removed' : 'resolved';
+    updatedList = reports.map((r) =>
+      r.id === reportId
+        ? {
+            ...r,
+            status: nextStatus,
+            resolvedBy: adminCheck.adminEmail || 'admin',
+            resolvedAt: nowIso
+          }
+        : r
+    );
+  }
+
+  await saveVideoErrorReports(updatedList);
+  return res.json({ success: true, data: updatedList });
+});
+
